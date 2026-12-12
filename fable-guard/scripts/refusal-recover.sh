@@ -25,6 +25,7 @@ PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)
 
 PANE="${FG_RT_PANE:-}"
 SESSION_ID="${FG_RT_SESSION_ID:-}"
+# shellcheck disable=SC2034  # passed by refusal-dispatch.sh; kept for parity with its env contract
 STATE_DIR="${FG_RT_STATE_DIR:-}"
 LOCKDIR="${FG_RT_LOCKDIR:-}"
 REPROMPT_F="${FG_RT_REPROMPT_F:-}"
