@@ -12,10 +12,9 @@ agentops dreaming の精緻化パスを **今すぐ 1 回** 実行します。�
 ## 実行手順
 
 1. `${CLAUDE_PLUGIN_ROOT}` または agentops プラグインの `scripts/` を解決する。
-2. 現在の cwd からメモリディレクトリを導出する:
-   `~/.claude/projects/<cwd の "/" を "-" に置換>/memory`
-   (`AGENTOPS_DREAM_MEMORY_DIR` があればそれを優先)。ディレクトリが無ければ「整理対象なし」と
-   報告して終了。
+2. `scripts/dream-lib.sh` の `memory_dir_from_cwd "$CWD"` で保存先を解決する。
+   `AGENTOPS_DREAM_MEMORY_DIR` があれば優先し、既定では cwd の `/` と `.` を
+   `-` に置換する。解決したディレクトリが無ければ「整理対象なし」と報告して終了。
 3. worker を **同期** (前景) で起動し、メモリディレクトリ全体を FOCUS として精緻化させる。
    delta gate はバイパスするが、その他の安全機構 (lock / evidence threshold / .bak + atomic /
    secret redaction / 最小権限モデル呼び出し / audit モード) は全て有効。
@@ -37,8 +36,7 @@ WORKER="$ROOT/scripts/dream-worker.sh"
 . "$LIB"
 
 CWD="$(pwd)"
-MEMDIR="$(AGENTOPS_DREAM_MEMORY_DIR="${AGENTOPS_DREAM_MEMORY_DIR:-}" sh -c 'echo "${AGENTOPS_DREAM_MEMORY_DIR}"')"
-[ -n "$MEMDIR" ] || MEMDIR="$(memory_dir_from_cwd "$CWD")"
+MEMDIR="$(memory_dir_from_cwd "$CWD")"
 if [ ! -d "$MEMDIR" ]; then echo "no memory dir at $MEMDIR — nothing to refine"; exit 0; fi
 
 STATE_DIR="$(state_dir_for "$MEMDIR")"
@@ -79,4 +77,4 @@ echo "dream finished. log: ~/.claude/agentops/dream.log"
 - refinement-only: transcript を読まず、ストアに無い事実は導入しない。
 - delete は高信頼 (>= max(threshold, 0.85)) のみ。下回れば flag に降格。
 - 変更ファイルは `.bak` バックアップ + atomic 書き込みで可逆。
-- マーカー外の AGENTS.md / MEMORY.md は決して書き換えない。
+- AGENTS.md / MEMORY.md の管理ブロックは開始・終了マーカーの順序と一意性を検証しない。重複や逆転があると管理対象外の行も失われ得る。
