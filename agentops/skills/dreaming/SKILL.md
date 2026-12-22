@@ -48,14 +48,14 @@ MEMORY.md インデックスのみ**で、出力は **構造化された編集�
 
 Stop hook で **モデルを呼ぶ前に bash だけで** 発火可否を判定します。
 
-1. メモリディレクトリの **fingerprint** を計算: 各 entry の `id<TAB>sha256(ファイル全体)`
-   (frontmatter+body)。`entry-id` = frontmatter の `name:`、無ければ basename。
-2. 前回の fingerprint (`fingerprint.json`) と比較し **delta** を算出。
+1. ファイル名から `.md` を除いた ID と、秘密値をマスクしたファイル全体の
+   `shasum` (取得できなければ `cksum`) をタブで区切り、ソートして **fingerprint** を作る。
+2. 前回の `fingerprint` ファイルと比較し **delta** を算出。
 3. delta = **新規 or ハッシュ変化した id** のみ。**削除は trigger しない** (削除は次回の
    fingerprint から落ちるだけ)。
 4. delta が空 → そのまま `exit 0` (モデル呼び出し無し)。
 5. delta が非空 → その entry 群を **FOCUS** として worker を detach。worker は lock 下で
-   delta を再計算して TOCTOU を防ぐ。
+   対象 ID がまだ存在するか再確認する。
 
 MEMORY.md は fingerprint から **除外**。worker 自身が毎回書き換える派生インデックスなので、
 含めると自分の書き込みが次回の dream を誘発する feedback loop になるため。
@@ -84,11 +84,10 @@ fingerprint を進めないので同じ delta が次回も再提案される)。
 
 モデルの自己採点は信用せず、bash が最終ゲートになります。
 
-- `relink`, 表現のみの `update` : confidence >= 0.50 で適用 (低バー)
-- 構造的 `update` (split/rename), `merge` : confidence >= threshold
-- `delete` : confidence >= max(threshold, 0.85) (高バー)。下回れば **flag に降格**
-- merge が threshold 未満 : **flag に降格** (データを失わない)
-- 0.50 未満 : op を drop
+- `relink`, 同じ ID の `update`, `flag` は confidence >= 0.50 で適用
+- `update` で元を残す split は confidence >= threshold で適用
+- `delete`, `merge`, 元を削除する rename は confidence >= max(threshold, 0.85) が必要。
+  しきい値未満、FOCUS 対象なし、破壊的操作の上限到達時は **flag に降格**
 - 矛盾解消: FOCUS (新しく再主張された) entry を優先 → より具体的/根拠のある表現 →
   決め手が無ければ **両方 flag** (delete/merge しない)
 
@@ -139,14 +138,16 @@ transcript を取り込まないため、典型的な間接プロンプトイン
 
 ```
 <!-- agentops:dreaming:start -->
-## Project memory (managed by agentops dreaming — do not edit between markers)
-- **<description>** ([[<id>]])
+# Project memory (managed by agentops dreaming — do not edit between markers)
+
+## <name> ([[<id>]])
+<description>
 <!-- agentops:dreaming:end -->
 ```
 
-**マーカー間しか書き換えません**。マーカーが無ければ末尾に 1 度だけ追記。マーカーが重複/
-不整合なら mirror を **skip** (fail-safe)。`user`/`feedback` や flag 済み・低信頼の個人/
-一時メモは AGENTS.md に漏らしません。AGENTS.md が VCS に commit される場合があるため、
+両マーカーがあれば開始行ごとに本文を挿入し、終了行までの既存本文を置換します。
+片方でも欠ければ末尾にブロックを追記します。重複や順序の逆転は検出されず、
+管理対象外の行が失われるおそれがあります。`user`、`feedback`、flag 済みの項目は除外します。AGENTS.md が VCS に commit される場合があるため、
 mirror は `AGENTOPS_DREAM_MIRROR_AGENTS=0` で無効化できます。
 
 **制約**: mirror は durable サブセットのみ。完全な記憶は Claude 側の per-project ストアが

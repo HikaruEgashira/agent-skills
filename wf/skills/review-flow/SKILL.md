@@ -12,15 +12,30 @@ PR $1 について理解しPR authorの身になってペアプロセッショ�
 レビュワーにわかりやすいように解説をしてください。
 
 ## Setup
-異なるリポジトリにいる場合は先に ~/ghq/github.com/{owner}/{repo} に移動してください。
-次のコマンドで PR の head ブランチの worktree を作り、出力されたパスで作業します。
+PR の base リポジトリ `~/ghq/github.com/{owner}/{repo}` に移動し、origin がそのリポジトリであることを確認します。
+fork の PR も base の pull ref から取得します。head のリポジトリ名とブランチ名は書き込み先の確認に使います。
 
 ```sh
-git fetch origin
-gh wt add "$(gh pr view $1 --json headRefName --jq .headRefName)"
+set -eu
+pr=$(gh pr view "$1" --json number,headRepository,headRepositoryOwner,headRefName,headRefOid)
+printf '%s\n' "$pr" | jq -e '[.headRepositoryOwner.login, .headRepository.name, .headRefName]'
+number=$(printf '%s\n' "$pr" | jq -er '.number')
+sha=$(printf '%s\n' "$pr" | jq -er '.headRefOid')
+git fetch --no-tags origin "refs/pull/$number/head"
+test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$sha"
+branch="review/pr-$number-$sha"
+if ! git show-ref --verify --quiet "refs/heads/$branch"; then
+  git branch --no-track "$branch" "$sha"
+fi
+test "$(git rev-parse "refs/heads/$branch")" = "$sha"
+gh wt add "$branch"
 ```
 
-"already checked out at <path>" と出たら、その既存の worktree を使います。
+取得中に head が変わった場合は PR 情報を取り直します。出力された worktree
+（既に checkout 済みならそのパス）で HEAD が上記 SHA と一致し、未コミットの変更がないことを確認します。
+以下の担当にも head の情報を渡し、push は本人の書き込み対象に限り、
+更新前の SHA を再確認して元の head リポジトリの `HEAD:refs/heads/<headRefName>` に行います。
+他人のブランチには push せず、修正案を報告します。
 
 ## Process
 parallelに以下のsubagentsを実行します
