@@ -36,7 +36,7 @@ user-invocable: false
 <example>
 <input>gh-verify + libverify</input>
 <output>
-libverify = platform 非依存 engine、34 controls、Creusot で形式証明(README: "libghostty for SDLC")。深さの貯蔵庫。
+libverify = platform 非依存 engine、controls は `libverify/crates/core/src/controls/mod.rs` の `all_controls()` を参照、Creusot で形式証明(README: "libghostty for SDLC")。深さの貯蔵庫。
 gh-verify = 薄い GitHub shell、engine を consume するだけ。
 深さは engine に隔離、楔は薄い → 教科書的に強い。別 platform shell を後から足せる拡張性も得る。
 </output>

@@ -33,7 +33,7 @@ MEMORY.md インデックスのみ**で、出力は **構造化された編集�
 |-------|------|------|
 | 1 | Light sleep | working set 構築 (delta + 1-hop リンク近傍 + 重複候補 + MEMORY.md)。純 bash、モデル無し |
 | 2 | REM sleep | least-privilege な `claude -p` を 1 回。モデルは JSON 編集オペのみ出力 |
-| 3 | Deep sleep | jq 検証 → evidence threshold ゲート → .bak + atomic に適用 → MEMORY.md / AGENTS.md 整合 |
+| 3 | Deep sleep | jq 検証 → evidence threshold ゲート → .bak の作成を試行 → atomic に適用 → MEMORY.md / AGENTS.md 整合 |
 
 - **Auto-Dreamer** (arXiv 2605.20616): オフライン consolidation とオンライン acquisition の
   分離。本機能は consolidation 側のみを実装し、trigger gate がその分離を体現する。
@@ -100,7 +100,7 @@ fingerprint を進めないので同じ delta が次回も再提案される)。
 - 提案本文が 空 / 空白のみ / リテラル "null" / 元本文の半分未満 (元が 200 bytes 以上のとき)
   なら op を **skip し、元ファイルは byte 単位で不変** (ログにのみ記録)
 - `merge` は損失側 entry を削除するため、統合済み本文 (string の `new_body`) が無ければ skip
-- 書き込みは常に 検証 → temp ファイル → atomic rename (`atomic_write`) + 実行前 `.bak`
+- `atomic_write` は既存ファイルのバックアップを試み、一時ファイルを書いてから rename する
 
 ## テスト
 
@@ -123,7 +123,7 @@ transcript を取り込まないため、典型的な間接プロンプトイン
 - **最小権限**: `claude -p --permission-mode plan` で `Bash,WebFetch,WebSearch,Edit,Write,
   NotebookEdit,Task,Read,Glob,Grep` を全て不許可。モデルは JSON を吐くだけで、ファイル/
   ネットワークに触れない。フラグ拒否時は **fail-closed** (緩い権限へフォールバックしない)。
-- **可逆性**: 変更ファイルは必ず `.bak` を作り temp+mv で atomic 書き込み。
+- **バックアップ**: `backup_once` は既存ファイルの変更前に `.bak` の作成を試みる。保存先の確保やコピーに失敗しても処理は続く。
 - **secret hygiene**: ログ書き込み前に secret を redact。secret を新規導入するオペは reject。
 - **injection-safe shell**: 全展開を quote、`eval` 不使用、cwd/session_id/transcript_path/
   ファイル内容をコマンド文字列に補間しない (内容は file/heredoc 経由)。

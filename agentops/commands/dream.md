@@ -16,7 +16,7 @@ agentops dreaming の精緻化パスを **今すぐ 1 回** 実行します。�
    `AGENTOPS_DREAM_MEMORY_DIR` があれば優先し、既定では cwd の `/` と `.` を
    `-` に置換する。解決したディレクトリが無ければ「整理対象なし」と報告して終了。
 3. worker を **同期** (前景) で起動し、メモリディレクトリ全体を FOCUS として精緻化させる。
-   delta gate はバイパスするが、その他の安全機構 (lock / evidence threshold / .bak + atomic /
+   delta gate はバイパスするが、その他の安全機構 (lock / evidence threshold / .bak の作成試行 + atomic /
    secret redaction / 最小権限モデル呼び出し / audit モード) は全て有効。
 
 引数で実行モードを切り替えられます (`$ARGUMENTS`):
@@ -68,13 +68,12 @@ export AGENTOPS_RT_MEMDIR="$MEMDIR" \
 echo "dream finished. log: ~/.claude/agentops/dream.log"
 ```
 
-4. 完了後、`~/.claude/agentops/dream.log` の末尾サマリ (proposed / validated / applied 件数) を
-   ユーザーに報告する。`audit` の場合は `~/.claude/agentops/staging/<key>/ops-*.json` の場所を
-   案内する。
+4. `~/.claude/agentops/dream.log` の当該実行の `model proposed` から提案件数、`done` の `applied` から適用した破壊的操作の件数を報告する。検証済みの総数はログに出ない。
+   `audit` では `audit: staged` に記録された件数と `ops-*.json` の保存先を報告する。
 
 ## 安全性メモ
 
 - refinement-only: transcript を読まず、ストアに無い事実は導入しない。
 - delete は高信頼 (>= max(threshold, 0.85)) のみ。下回れば flag に降格。
-- 変更ファイルは `.bak` バックアップ + atomic 書き込みで可逆。
+- 既存ファイルの `.bak` 作成を試み、失敗しても atomic 書き込みを続ける。
 - AGENTS.md / MEMORY.md の管理ブロックは開始・終了マーカーの順序と一意性を検証しない。重複や逆転があると管理対象外の行も失われ得る。
