@@ -6,6 +6,6 @@ description: |
 model: haiku
 ---
 
-gh wt add <branch> でgit worktreeを作成します。
+gh wt add --new <branch> で新しいブランチのgit worktreeを作成します。既存のブランチなら --new は不要です。
 branch名にslashは使わないこと。
 実装後は commit-push-pr-flow を呼び出すこと
