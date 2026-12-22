@@ -269,7 +269,7 @@ Initial-build keywords alone won't trigger follow-up requests. Include expressio
 - "redo just the {sub-task} of {domain}"
 - "based on the previous result", "improve the output"
 
-**2. A context-check step in the orchestrator's Phase 1:**
+**2. A context-check step in the orchestrator's Phase 0:**
 At workflow start, check for existing output to decide the run mode:
 - `_workspace/` exists + user requests a partial fix → **partial re-run** (re-invoke only that agent)
 - `_workspace/` exists + user provides new input → **new run** (move the old `_workspace` to `_workspace_prev/`)
@@ -426,7 +426,7 @@ After generation, confirm:
 - [ ] trigger validation done (should-trigger + should-NOT-trigger)
 - [ ] **harness pointer registered in CLAUDE.md** (trigger rule only — no change log)
 - [ ] **agent/skill add/remove/edit recorded in the README change log** (not CLAUDE.md)
-- [ ] **context-check step in orchestrator Phase 1** (initial / follow-up / partial re-run)
+- [ ] **context-check step in orchestrator Phase 0** (initial / follow-up / partial re-run)
 
 ## References
 

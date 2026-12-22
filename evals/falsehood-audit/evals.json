@@ -1,6 +1,6 @@
 {
   "skill_name": "falsehood-audit",
-  "notes": "Test cases follow evals/seeding.md: seed known falsehoods into a copy of any target repo, run a blind audit, and grade detection. Replace <target> with the seeded copy path. Baseline runs (without skill) use the same prompt minus the skill reference.",
+  "notes": "Test cases follow evals/falsehood-audit/seeding.md: seed known falsehoods into a copy of any target repo, run a blind audit, and grade detection. Replace <target> with the seeded copy path. Baseline runs (without skill) use the same prompt minus the skill reference.",
   "evals": [
     {
       "id": 1,
