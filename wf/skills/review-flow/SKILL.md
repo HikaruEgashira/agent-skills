@@ -12,8 +12,15 @@ PR $1 について理解しPR authorの身になってペアプロセッショ�
 レビュワーにわかりやすいように解説をしてください。
 
 ## Setup
-"gh wt co $1" で対象のworktreeに切り替えます。
-もしも異なるリポジトリにいる場合は先に ~/ghq/githtub.com/{owner}/{repo} に移動してください。
+異なるリポジトリにいる場合は先に ~/ghq/github.com/{owner}/{repo} に移動してください。
+次のコマンドで PR の head ブランチの worktree を作り、出力されたパスで作業します。
+
+```sh
+git fetch origin
+gh wt add "$(gh pr view $1 --json headRefName --jq .headRefName)"
+```
+
+"already checked out at <path>" と出たら、その既存の worktree を使います。
 
 ## Process
 parallelに以下のsubagentsを実行します
