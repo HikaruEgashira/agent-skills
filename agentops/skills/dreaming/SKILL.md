@@ -51,9 +51,8 @@ Stop hook で **モデルを呼ぶ前に bash だけで** 発火可否を判定�
 1. ファイル名から `.md` を除いた ID と、秘密値をマスクしたファイル全体の
    `shasum` (取得できなければ `cksum`) をタブで区切り、ソートして **fingerprint** を作る。
 2. 前回の `fingerprint` ファイルと比較し **delta** を算出。
-3. delta = **新規 or ハッシュ変化した id** のみ。**削除は trigger しない** (削除は次回の
-   fingerprint から落ちるだけ)。
-4. delta が空 → そのまま `exit 0` (モデル呼び出し無し)。
+3. delta には新規またはハッシュが変化した ID を含める。送信上限で省いた分は次回に残す。
+4. 削除だけならモデルを呼ばず、索引と有効なミラーを更新する。変更がなければ終了する。
 5. delta が非空 → その entry 群を **FOCUS** として worker を detach。worker は lock 下で
    対象 ID がまだ存在するか再確認する。
 
@@ -145,9 +144,8 @@ transcript を取り込まないため、典型的な間接プロンプトイン
 <!-- agentops:dreaming:end -->
 ```
 
-両マーカーがあれば開始行ごとに本文を挿入し、終了行までの既存本文を置換します。
-片方でも欠ければ末尾にブロックを追記します。重複や順序の逆転は検出されず、
-管理対象外の行が失われるおそれがあります。`user`、`feedback`、flag 済みの項目は除外します。AGENTS.md が VCS に commit される場合があるため、
+マーカーが1組あればその間を置換し、両方なければ末尾に追記します。
+片方だけ、重複、逆順の場合はそのファイルを変更しません。`user`、`feedback`、flag 済みの項目は除外します。AGENTS.md が VCS に commit される場合があるため、
 mirror は `AGENTOPS_DREAM_MIRROR_AGENTS=0` で無効化できます。
 
 **制約**: mirror は durable サブセットのみ。完全な記憶は Claude 側の per-project ストアが

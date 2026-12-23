@@ -332,50 +332,42 @@ LOCK_STALE_SECS=900
 
 _now() { date +%s 2>/dev/null || echo 0; }
 
+# The returned handle is an empty directory unique to this acquisition.
+# rmdir on that exact name is the ownership check and the release in one step.
 lock_acquire() {
-  # lock_acquire MEMDIR -> rc 0 and prints lockdir on success.
-  local dir="$1" ld my_token tok_file lock_mtime now
-  ld="$(state_dir_for "$dir")/lock"
-  mkdir -p "$(dirname "$ld")" 2>/dev/null || true
-  my_token="$$-$(_now)-$RANDOM"
-
-  if mkdir "$ld" 2>/dev/null; then
-    printf '%s\n' "$my_token" >"$ld/owner" 2>/dev/null || true
-    printf '%s' "$ld"; return 0
+  local ld lease now stamp
+  ld="$(state_dir_for "$1")/lock"
+  mkdir -p "$(dirname "$ld")" || return 1
+  if ! mkdir "$ld" 2>/dev/null; then
+    now=$(_now)
+    stamp=$(stat -c %Y "$ld" 2>/dev/null || stat -f %m "$ld" 2>/dev/null) || return 1
+    [ "$((now - stamp))" -ge "$LOCK_STALE_SECS" ] || return 1
+    # An abandoned lock from the previous format contains a plain owner file.
+    if [ -f "$ld/owner" ]; then rm "$ld/owner" 2>/dev/null || return 1; fi
+    for lease in "$ld"/lease.*; do
+      [ -d "$lease" ] || break
+      now=$(_now)
+      stamp=$(stat -c %Y "$lease" 2>/dev/null || stat -f %m "$lease" 2>/dev/null) || return 1
+      [ "$((now - stamp))" -ge "$LOCK_STALE_SECS" ] || return 1
+      rmdir "$lease" 2>/dev/null || return 1
+    done
+    # Also recover an interrupted acquisition. Never remove a populated lock.
+    rmdir "$ld" 2>/dev/null && mkdir "$ld" 2>/dev/null || return 1
   fi
-
-  # lock exists -- check staleness.
-  now=$(_now)
-  lock_mtime=$(stat -f %m "$ld" 2>/dev/null || stat -c %Y "$ld" 2>/dev/null || echo "$now")
-  if [ "$((now - lock_mtime))" -lt "$LOCK_STALE_SECS" ]; then
-    return 1  # fresh lock held by someone else.
-  fi
-
-  # stale: attempt a race-safe reclaim. Use a uniquely-named claim dir so two
-  # reclaimers cannot both believe they won.
-  local claim="${ld}.reclaim.${my_token}"
-  if ! mkdir "$claim" 2>/dev/null; then
+  lease=$(mktemp -d "$ld/lease.XXXXXXXX" 2>/dev/null) || return 1
+  set -- "$ld"/lease.*
+  if [ "$#" != 1 ] || [ "$1" != "$lease" ]; then
+    rmdir "$lease" 2>/dev/null
     return 1
   fi
-  rm -rf "$ld" 2>/dev/null || true
-  if mkdir "$ld" 2>/dev/null; then
-    printf '%s\n' "$my_token" >"$ld/owner" 2>/dev/null || true
-    rm -rf "$claim" 2>/dev/null || true
-    # verify ownership token round-trips (another reclaimer may have raced
-    # between our rm and mkdir; if so, owner won't match).
-    tok_file=$(cat "$ld/owner" 2>/dev/null)
-    if [ "$tok_file" = "$my_token" ]; then
-      printf '%s' "$ld"; return 0
-    fi
-    return 1
-  fi
-  rm -rf "$claim" 2>/dev/null || true
-  return 1
+  printf '%s' "$lease"
 }
 
 lock_release() {
-  # lock_release LOCKDIR
-  [ -n "$1" ] && rm -rf "$1" 2>/dev/null || true
+  case "$1" in
+    */lock/lease.*) rmdir "$1" 2>/dev/null && rmdir "${1%/*}" 2>/dev/null ;;
+  esac
+  return 0
 }
 
 # --------------------------------------------------------------------------
@@ -492,26 +484,33 @@ managed_block_upsert() {
   # managed_block_upsert FILE START END <stdin=block-content>
   # If file lacks the markers, append a fresh block. Atomic.
   local file="$1" start="$2" end="$3" content dir tmp
-  content=$(cat)
+  content=$(cat) || return 1
+  case "$content" in *"$start"*|*"$end"*) return 1 ;; esac
   dir=$(dirname "$file")
-  mkdir -p "$dir" 2>/dev/null || true
-  backup_once "$file"
+  mkdir -p "$dir" 2>/dev/null || return 1
   tmp=$(mktemp "${dir}/.dwblk.XXXXXX" 2>/dev/null) || return 1
-
-  if [ -f "$file" ] && grep -qF "$start" "$file" 2>/dev/null && grep -qF "$end" "$file" 2>/dev/null; then
-    # awk getline-from-file needs the replacement body on disk first.
-    printf '%s\n' "$content" >"$tmp.body" 2>/dev/null
-    awk -v s="$start" -v e="$end" -v cf="$tmp.body" '
-      BEGIN{ skip=0 }
-      index($0,s){ print; while((getline line < cf)>0) print line; close(cf); skip=1; next }
-      index($0,e){ skip=0; print; next }
-      skip==1 { next }
-      { print }
-    ' "$file" >"$tmp" 2>/dev/null
-    rm -f "$tmp.body" 2>/dev/null
-  else
-    { [ -f "$file" ] && cat "$file"; printf '\n%s\n%s\n%s\n' "$start" "$content" "$end"; } >"$tmp" 2>/dev/null
+  printf '%s\n' "$content" >"$tmp.body" || { rm -f "$tmp" "$tmp.body"; return 1; }
+  local source=/dev/null
+  [ ! -e "$file" ] || source="$file"
+  if ! awk -v s="$start" -v e="$end" -v cf="$tmp.body" '
+    function body( line,rc) {
+      while ((rc=getline line < cf)>0) print line
+      if (rc<0) exit 1
+      close(cf)
+    }
+    index($0,s) { if ($0!=s || state!=0) exit 1; print; body(); state=1; next }
+    index($0,e) { if ($0!=e || state!=1) exit 1; print; state=2; next }
+    state!=1 { print }
+    END {
+      if (state==1) exit 1
+      if (!state) { print ""; print s; body(); print e }
+    }
+  ' "$source" >"$tmp"; then
+    rm -f "$tmp" "$tmp.body"
+    return 1
   fi
+  rm -f "$tmp.body"
+  backup_once "$file"
   mv -f "$tmp" "$file" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
   return 0
 }
