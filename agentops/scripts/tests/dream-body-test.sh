@@ -48,7 +48,15 @@ rename() { printf '{"op":"update","target_ids":["%s"],"new_name":"%s","new_body"
 delete() { printf '{"op":"delete","target_ids":["%s"],"confidence":1}' "$1"; }
 other() { printf -- '---\nname: other\ndescription: d\ntype: project\n---\nother text\n' >"$mem/other.md"; }
 processed() { cut -f1 "$state/fingerprint" 2>/dev/null | grep -qxF "$1"; }
-no_copies() { [ -z "$(find "$HOME" \( -name 'agentops-dream*' -o -name '*.bak' -o -name '.dwtmp*' \))" ]; }
+# Files under HOME, other than the listed ones, that contain the text.
+copies() {
+  local text="$1" file skip
+  shift
+  { grep -rlF -- "$text" "$HOME" || true; } | while IFS= read -r file; do
+    for skip in "$@"; do [ "$file" != "$skip" ] || continue 2; done
+    printf '%s\n' "$file"
+  done
+}
 pass() { echo "PASS: $step"; }
 
 start 'plain Markdown is all body'
@@ -62,7 +70,7 @@ done
 grep -qF '[agentops:dreaming flag] dreaming: check' "$mem/plain.md"; grep -qxF -- '- [[other]]' "$mem/plain.md"
 run "$(rename plain moved)" plain
 grep -qxF 'fact one' "$mem/moved.md"; [ ! -e "$mem/plain.md" ]
-processed moved; no_copies
+processed moved; [ -z "$(copies 'fact one' "$mem/moved.md" "$HOME/sent")" ]
 pass
 
 start 'CRLF entries keep their fields and text'
@@ -121,15 +129,117 @@ run "$(flag a)" a
 cmp "$HOME/a.before" "$mem/a.md"
 pass
 
-start 'a run leaves no copy of the memory, also when it is killed'
-printf 'original text\n' >"$mem/a.md"
-real_mv=$(command -v mv)
-printf '%s\n' '#!/usr/bin/env bash' 'case "${!#}" in "$HOME/memory/"*) kill -9 "$PPID" ;; esac' "exec $real_mv \"\$@\"" >"$HOME/bin/mv"
-chmod +x "$HOME/bin/mv"
-run "$(flag a)" a 2>/dev/null || true
-grep -qxF 'original text' "$mem/a.md"
-[ -z "$(find "$HOME" -name 'agentops-dream-bak*' -o -name '*.bak')" ]
+# A project with its own rules, two entries and an unmasked secret in one of them.
+# $HOME/stop holds what the model or mv does at the point where a case interrupts the run.
+secret='token: raw-secret-value'
+interrupted() {
+  start "$1"
+  export AGENTOPS_DREAM_MIRROR_AGENTS=1
+  mkdir "$HOME/other-memory"
+  printf -- '---\nname: a\ndescription: about a\ntype: project\n---\noriginal text\n%s\n' "$secret" >"$mem/a.md"
+  other
+  printf 'project rules\n' >"$HOME/AGENTS.md"
+  printf 'my index\n' >"$mem/MEMORY.md"
+  real_mv=$(command -v mv)
+  printf '%s\n' '#!/usr/bin/env bash' 'cat >/dev/null' '[ "$(cat "$HOME/stop-at")" != model ] || . "$HOME/stop"' 'cat "$HOME/response"' >"$HOME/model"
+  printf '%s\n' '#!/usr/bin/env bash' '[ "${!#}" != "$(cat "$HOME/stop-at")" ] || . "$HOME/stop"' "exec $real_mv \"\$@\"" >"$HOME/bin/mv"
+  # The worker's pid, also when the model runs below timeout.
+  printf '%s\n' '#!/bin/sh' 'case "$1" in */dream-worker.sh) echo "$$" >"$HOME/pid" ;; esac' 'exec /bin/bash "$@"' >"$HOME/bin/bash"
+  chmod +x "$HOME/model" "$HOME/bin/mv" "$HOME/bin/bash"
+}
+bash() { PATH="$HOME/bin:$PATH" command bash "$@"; }
+# The start of a run for another project, which has nothing to do there.
+next_start() { printf '{"cwd":"%s"}' "$HOME" | AGENTOPS_DREAM_MEMORY_DIR="$HOME/other-memory" bash "$root/scripts/dream.sh"; }
+
+for at in model memory/a.md memory/MEMORY.md AGENTS.md; do
+  interrupted "a run killed at $at leaves no text after the next start"
+  case "$at" in model) echo model ;; *) echo "$HOME/$at" ;; esac >"$HOME/stop-at"
+  echo 'kill -9 "$(cat "$HOME/pid")"' >"$HOME/stop"
+  run "$(flag a)" a 2>/dev/null || true
+  ! kill -0 "$(cat "$HOME/pid")" 2>/dev/null || exit 1
+  [ -d "$state/lock" ]
+  grep -qxF 'original text' "$mem/a.md"; grep -qxF "$secret" "$mem/a.md"; grep -qxF 'project rules' "$HOME/AGENTS.md"
+  # While the model runs, the unmasked text is nowhere else.
+  [ "$at" != model ] || [ -z "$(copies raw-secret-value "$mem/a.md")" ]
+  next_start
+  for text in 'original text' raw-secret-value; do [ -z "$(copies "$text" "$mem/a.md")" ]; done
+  [ -z "$(copies 'project rules' "$HOME/AGENTS.md")" ]
+  [ -z "$(copies 'about a' "$mem/a.md" "$mem/MEMORY.md" "$HOME/AGENTS.md")" ]
+  grep -qxF 'original text' "$mem/a.md"; grep -qxF 'project rules' "$HOME/AGENTS.md"
+  pass
+done
+
+interrupted 'a start leaves the workspace of a running worker alone'
+echo model >"$HOME/stop-at"
+cat >"$HOME/stop" <<'STOP'
+ls -d "$HOME/.claude/agentops/work"/run.* >"$HOME/workspace"
+printf '{"cwd":"%s"}' "$HOME" | AGENTOPS_DREAM_MEMORY_DIR="$HOME/other-memory" bash "$CLAUDE_PLUGIN_ROOT/scripts/dream.sh"
+[ ! -s "$(cat "$HOME/workspace")/owner" ] || touch "$HOME/kept"
+STOP
+run "$(flag a)" a
+[ -e "$HOME/kept" ]; grep -qF 'dreaming: check' "$mem/a.md"; [ ! -e "$(cat "$HOME/workspace")" ]
 pass
+
+start 'only the workspace and temp file of a finished run are removed'
+sh -c 'echo "$$"' >"$HOME/dead"
+printf '%s\n' '#!/bin/sh' 'cat "$HOME/ps"' >"$HOME/bin/ps"; chmod +x "$HOME/bin/ps"
+mkdir -p "$WORK_ROOT" "$HOME/target"; echo keep >"$HOME/target/text"
+workspace() { mkdir "$WORK_ROOT/run.$1"; printf '%s\n%s\n%s\n' "$2" "$3" "${4:-}" >"$WORK_ROOT/run.$1/owner"; }
+here=$(uname -n)
+workspace dead0001 "$(cat "$HOME/dead")" "$here"; echo x >"$mem/.dwtmp.dead0001"; printf '%s' "$mem/.dwtmp.dead0001" >"$WORK_ROOT/run.dead0001/commit"
+workspace dead0002 "$(cat "$HOME/dead")" "$here"; printf '%s' "$HOME/target/text" >"$WORK_ROOT/run.dead0002/commit"
+workspace reused01 "$$" "$here"
+workspace remote01 "$(cat "$HOME/dead")" elsewhere "$HOME/lease"; mkdir "$HOME/lease"
+mkdir "$WORK_ROOT/run.starting" "$WORK_ROOT/run.a.b" "$WORK_ROOT/keep"; ln -s "$HOME/target" "$WORK_ROOT/run.linked01"
+touch -t 200001010000 "$WORK_ROOT/run.a.b" "$HOME/target" "$WORK_ROOT/run.remote01"
+echo 'another program' >"$HOME/ps"
+(PATH="$HOME/bin:$PATH"; workspace_reclaim)
+[ "$(cd "$WORK_ROOT" && echo *)" = 'keep run.a.b run.linked01 run.remote01 run.starting' ]
+[ ! -e "$mem/.dwtmp.dead0001" ]; grep -qx keep "$HOME/target/text"
+touch -t 200001010000 "$WORK_ROOT/run.starting" "$HOME/lease"
+workspace running1 "$$" "$here"; echo "bash $root/scripts/dream-worker.sh" >"$HOME/ps"
+(PATH="$HOME/bin:$PATH"; workspace_reclaim)
+[ "$(cd "$WORK_ROOT" && echo *)" = 'keep run.a.b run.linked01 run.running1' ]
+mv "$WORK_ROOT" "$HOME/moved"; ln -s "$HOME/moved" "$WORK_ROOT"; : >"$HOME/ps"
+workspace dead0003 "$(cat "$HOME/dead")" "$here"
+(PATH="$HOME/bin:$PATH"; workspace_reclaim)
+[ -e "$HOME/moved/run.dead0003/owner" ]
+pass
+
+# A deletion reaches the index and the mirror whatever happens to the model.
+deleted_entry() {
+  start "$1"
+  export AGENTOPS_DREAM_MIRROR_AGENTS=1
+  other
+  printf -- '---\nname: gone\ndescription: deleted fact\ntype: project\n---\ntext\n' >"$mem/gone.md"
+  run '' other gone
+  grep -qF 'deleted fact' "$mem/MEMORY.md"; grep -qF 'deleted fact' "$HOME/AGENTS.md"
+  rm "$mem/gone.md"
+  printf 'long new text %s\n' 1 2 3 4 5 6 7 8 9 >"$mem/new.md"
+}
+reflected() {
+  [ -z "$(copies 'deleted fact')" ]; grep -qF '[[other]]' "$mem/MEMORY.md"
+  ! processed new || exit 1
+}
+deleted_entry 'a deletion is reflected when the new text does not fit the payload'
+AGENTOPS_DREAM_MAX_BYTES=100 run '' new
+[ ! -e "$HOME/sent" ]; reflected
+pass
+deleted_entry 'a deletion is reflected when the model call fails'
+printf '%s\n' '#!/bin/sh' 'cat >/dev/null' 'exit 1' >"$HOME/model"
+run '' new
+reflected
+pass
+deleted_entry 'a deletion is reflected when the model is killed'
+printf '%s\n' '#!/bin/sh' 'kill -9 "$$"' >"$HOME/model"
+run '' new 2>/dev/null
+reflected
+pass
+deleted_entry 'audit mode changes neither the index nor the mirror'
+AGENTOPS_DREAM_PROMOTE=audit run '' new
+grep -qF 'deleted fact' "$mem/MEMORY.md"; grep -qF 'deleted fact' "$HOME/AGENTS.md"
+pass
+export AGENTOPS_DREAM_MIRROR_AGENTS=0
 
 start 'the memory directory follows CLAUDE_CONFIG_DIR'
 [ "$(memory_dir_from_cwd /x/y)" = "$HOME/.claude/projects/-x-y/memory" ]

@@ -403,6 +403,17 @@ fingerprint_delta() {
   comm -23 <(sort "$cur") <(sort "$old") | awk -F'\t' '{print $1}' | sort -u
 }
 
+lists_stale() {
+  # lists_stale STATE_DIR MEMDIR -> rc 0 if the index and mirror must be rebuilt.
+  # They list entries that the model has not processed yet, so the fingerprint cannot
+  # tell. "listed" holds the ids they show; "unlisted" exists from the first change
+  # until they are rebuilt.
+  local listed="$1/listed"
+  [ ! -f "$1/unlisted" ] || return 0
+  [ -f "$listed" ] || listed="$1/fingerprint"
+  [ -s "$listed" ] && comm -23 <(cut -f1 "$listed" | sort) <(entry_ids "$2") | grep -q .
+}
+
 # --------------------------------------------------------------------------
 # lock: atomic via mkdir; stale reclaim is race-safe via a per-pid token.
 # (Finding: stale-lock TOCTOU allows two workers.)
@@ -448,6 +459,80 @@ lock_release() {
     */lock/lease.*) rmdir "$1" 2>/dev/null && rmdir "${1%/*}" 2>/dev/null ;;
   esac
   return 0
+}
+
+# --------------------------------------------------------------------------
+# workspace: the one directory that holds the files of a run. SIGKILL skips every
+# trap, so the next start of any run removes what a finished run left here.
+# "owner" says whose it is: pid, host, lease. "commit" names the temp file that
+# the run may have had next to a file it was replacing.
+# --------------------------------------------------------------------------
+
+WORK_ROOT="${LOG_DIR}/work"
+WORK=""
+
+workspace_root_ok() { [ -d "$WORK_ROOT" ] && [ ! -L "$WORK_ROOT" ] && [ -O "$WORK_ROOT" ]; }
+
+workspace_open() {
+  # workspace_open LEASE -> sets WORK. No text goes in before the owner is recorded.
+  mkdir -p "$WORK_ROOT" 2>/dev/null && workspace_root_ok || return 1
+  WORK=$(mktemp -d "$WORK_ROOT/run.XXXXXXXX" 2>/dev/null) || { WORK=""; return 1; }
+  printf '%s\n%s\n%s\n' "$$" "$(uname -n)" "$1" >"$WORK/owner.new" && mv -f "$WORK/owner.new" "$WORK/owner" && return 0
+  rm -rf "${WORK:?}"
+  WORK=""
+  return 1
+}
+
+idle_for() {
+  # idle_for PATH SECS -> rc 0 if PATH was last modified at least SECS ago.
+  local stamp
+  stamp=$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null) || return 1
+  [ "$(($(_now) - stamp))" -ge "$2" ]
+}
+
+worker_alive() {
+  # The pid may have been reused by another program. Without ps, any process counts.
+  local args
+  args=$(ps -ww -o args= -p "$1" 2>/dev/null)
+  case "$args" in *dream-worker.sh*) return 0 ;; ?*) return 1 ;; esac
+  kill -0 "$1" 2>/dev/null
+}
+
+workspace_finished() {
+  # rc 0 only if the run that owns workspace DIR cannot be running any more.
+  local pid="" host="" lease=""
+  if [ -f "$1/owner" ]; then
+    { IFS= read -r pid; IFS= read -r host; lease=$(cat); } <"$1/owner"
+  fi
+  case "$pid" in ''|*[!0-9]*) idle_for "$1" "$LOCK_STALE_SECS"; return ;; esac
+  if [ "$host" = "$(uname -n)" ]; then ! worker_alive "$pid"; return; fi
+  # A pid of another host or container says nothing here. A running worker keeps its lease fresh.
+  idle_for "$1" "$LOCK_STALE_SECS" && { [ ! -d "$lease" ] || idle_for "$lease" "$LOCK_STALE_SECS"; }
+}
+
+workspace_remove() {
+  # Remove workspace DIR and the temp file it recorded, after checking both paths.
+  local run="${1#"$WORK_ROOT"/run.}" tmp
+  [ "$1" = "$WORK_ROOT/run.$run" ] && [ "${#run}" = 8 ] || return 1
+  case "$run" in *[!A-Za-z0-9]*) return 1 ;; esac
+  workspace_root_ok && [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] || return 1
+  if [ -f "$1/commit" ]; then
+    tmp=$(cat "$1/commit") || return 1
+    # The name holds this run's id, so no other run or program uses it.
+    if [ "${tmp##*/}" = ".dwtmp.$run" ] && [ -f "$tmp" ] && [ ! -L "$tmp" ] && [ -O "$tmp" ]; then
+      rm -f "$tmp" 2>/dev/null || return 1
+    fi
+  fi
+  rm -rf "${1:?}" 2>/dev/null
+}
+
+workspace_reclaim() {
+  local dir
+  for dir in "$WORK_ROOT"/run.*; do
+    [ -d "$dir" ] && [ "$dir" != "$WORK" ] && workspace_finished "$dir" || continue
+    if workspace_remove "$dir"; then log "workspace: removed $dir of a finished run"
+    else log "workspace: $dir could not be removed"; fi
+  done
 }
 
 # --------------------------------------------------------------------------
@@ -525,6 +610,7 @@ body_guard_ok() {
 # the new content was made from. LOCKDIR is set by the worker.
 # A change is one rename of a complete, compared temp file, so a failure leaves
 # the old file in place. No copy of the old content is kept: it could be read later.
+# The temp file is recorded in the workspace first, so that a killed run's is found.
 # --------------------------------------------------------------------------
 
 lock_owned() {
@@ -555,7 +641,10 @@ commit_file() {
   local dest="$1" expected="$2" src="${3:-}" rc=1
   if [ -n "$src" ]; then
     dest=$(resolve_inside "$dest") || { log "commit: $1 leads outside its directory -> refused"; return 1; }
-    COMMIT_TMP=$(mktemp "${dest%/*}/.dwtmp.XXXXXX" 2>/dev/null) || return 1
+    [ -n "$WORK" ] || return 1
+    COMMIT_TMP="${dest%/*}/.dwtmp.${WORK##*/run.}"
+    printf '%s' "$COMMIT_TMP" >"$WORK/commit" && (umask 077; set -C; : >"$COMMIT_TMP") 2>/dev/null ||
+      { COMMIT_TMP=""; return 1; }
     # Keep the mode of an existing file.
     [ ! -f "$dest" ] || cp -p "$dest" "$COMMIT_TMP" 2>/dev/null
     cat "$src" >"$COMMIT_TMP" 2>/dev/null && cmp -s "$src" "$COMMIT_TMP" || { commit_discard; return 1; }
@@ -592,23 +681,24 @@ managed_block_upsert() {
   # managed_block_upsert FILE START END <stdin=block-content>
   # If file lacks the markers, append a fresh block. An edit made meanwhile is
   # kept: the block is rebuilt on top of it.
-  local file="$1" start="$2" end="$3" content work expected try rc=1
+  local file="$1" start="$2" end="$3" content expected old try rc=1
   # Never replace a link that leads elsewhere, for example into a dotfiles store.
   if [ -L "$file" ] && ! resolve_inside "$file" >/dev/null; then log "block: $file links outside its directory -> skip"; return 0; fi
   content=$(cat) || return 1
   case "$content" in *"$start"*|*"$end"*) return 1 ;; esac
-  work=$(mktemp -d "${TMPDIR:-/tmp}/agentops-block.XXXXXX" 2>/dev/null) || return 1
-  printf '%s\n' "$content" >"$work/body"
+  [ -n "$WORK" ] && printf '%s\n' "$content" >"$WORK/block" || return 1
   for try in 1 2 3; do
-    : >"$work/old"
+    # The version is taken before the text is read: commit_file then refuses the
+    # result if the file changed in between.
+    old=/dev/null
     if [ -e "$file" ]; then
-      cat "$file" >"$work/old" 2>/dev/null || break
-      expected=$(version_of "$work/old")
+      old="$file"
+      expected=$(version_of "$file")
     else
       expected=$(version_of "$file")
       [ "$expected" = "-" ] || expected=$(version_of "$(resolve_inside "$file")")
     fi
-    awk -v s="$start" -v e="$end" -v cf="$work/body" '
+    awk -v s="$start" -v e="$end" -v cf="$WORK/block" '
       function body( line,rc) {
         while ((rc=getline line < cf)>0) print line
         if (rc<0) exit 1
@@ -621,11 +711,11 @@ managed_block_upsert() {
         if (state==1) exit 1
         if (!state) { print ""; print s; body(); print e }
       }
-    ' "$work/old" >"$work/new" || break
-    if [ "$expected" != "-" ] && cmp -s "$work/old" "$work/new"; then rc=0; break; fi
-    commit_file "$file" "$expected" "$work/new" && { rc=0; break; }
+    ' "$old" >"$WORK/block.new" || break
+    if [ "$expected" != "-" ] && cmp -s "$old" "$WORK/block.new"; then rc=0; break; fi
+    commit_file "$file" "$expected" "$WORK/block.new" && { rc=0; break; }
     lock_owned || break
   done
-  rm -rf "${work:?}"
+  rm -f "$WORK/block" "$WORK/block.new"
   return "$rc"
 }

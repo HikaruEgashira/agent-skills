@@ -42,6 +42,9 @@ STDIN_JSON=$(cat 2>/dev/null)
 STOP_ACTIVE=$(printf '%s' "$STDIN_JSON" | jq -r '.stop_hook_active // false' 2>/dev/null)
 [ "$STOP_ACTIVE" = "true" ] && exit 0
 
+# A killed run of any project may have left text behind. Do not wait for its project.
+workspace_reclaim
+
 CWD=$(printf '%s' "$STDIN_JSON" | jq -r '.cwd // empty' 2>/dev/null)
 SESSION_ID=$(printf '%s' "$STDIN_JSON" | jq -r '.session_id // empty' 2>/dev/null)
 
@@ -66,15 +69,8 @@ fingerprint_delta "$FP_CUR" "$FP_OLD" 2>/dev/null | while IFS= read -r id; do
   if entry_readable "$MEMDIR/$id.md"; then printf '%s\n' "$id"; fi
 done >"$DELTA_F"
 
-# The index and mirror list entries that the model has not processed yet, so the
-# fingerprint cannot tell when they are stale. "listed" holds the ids they show;
-# "unlisted" exists from the first change until they are rebuilt.
-LISTED="${STATE_DIR}/listed"
-[ -f "$LISTED" ] || LISTED="$FP_OLD"
 REFRESH=0
-if [ -f "${STATE_DIR}/unlisted" ]; then REFRESH=1
-elif [ -s "$LISTED" ] && comm -23 <(cut -f1 "$LISTED" | sort) <(cut -f1 "$FP_CUR" | sort) | grep -q .; then REFRESH=1
-fi
+if lists_stale "$STATE_DIR" "$MEMDIR"; then REFRESH=1; fi
 
 if [ -s "$DELTA_F" ] && { ! rate_ok "$MEMDIR" || ! CLAUDE_BIN=$(claude_bin); }; then
   # The model has to wait; a refresh does not.
