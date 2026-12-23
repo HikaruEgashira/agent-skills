@@ -60,7 +60,11 @@ FP_CUR=$(mktemp "${STATE_DIR}/fp.cur.XXXXXX" 2>/dev/null) || { log "skip: mktemp
 DELTA_F=$(mktemp "${STATE_DIR}/fp.delta.XXXXXX" 2>/dev/null) || { rm -f "$FP_CUR"; exit 0; }
 
 fingerprint "$MEMDIR" >"$FP_CUR" 2>/dev/null
-fingerprint_delta "$FP_CUR" "$FP_OLD" >"$DELTA_F" 2>/dev/null
+# An entry that cannot be read reliably stays out of the fingerprint. It becomes
+# work when it is repaired, not at every Stop until then.
+fingerprint_delta "$FP_CUR" "$FP_OLD" 2>/dev/null | while IFS= read -r id; do
+  if entry_readable "$MEMDIR/$id.md"; then printf '%s\n' "$id"; fi
+done >"$DELTA_F"
 
 # The index and mirror list entries that the model has not processed yet, so the
 # fingerprint cannot tell when they are stale. "listed" holds the ids they show;
