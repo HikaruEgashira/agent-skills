@@ -52,9 +52,9 @@ Stop hook で **モデルを呼ぶ前に bash だけで** 発火可否を判定�
    `shasum` (取得できなければ `cksum`) をタブで区切り、ソートして **fingerprint** を作る。
 2. 前回の `fingerprint` ファイルと比較し **delta** を算出。
 3. delta には新規またはハッシュが変化した ID を含める。送信上限で省いた分は次回に残す。
-4. 索引に載せた ID (`listed`) が消えた場合と、前回の索引・ミラーの更新が終わらなかった場合
-   (`unlisted` が残る) は、モデルを呼ばずに索引とミラーを更新する。モデル未送信の entry の削除も含む。
-   変更がなければ終了する。
+4. 索引とミラーの元になる内容が、前回載せた版 (`listed`) から変わった場合と、前回の更新が終わらなかった場合
+   (`unlisted` が残る) は、モデルの処理とは別に索引とミラーを更新する。entry の削除、説明・型・flag の変更、本文への
+   秘密値の追加を含み、モデルの失敗や実行間隔の制限には左右されない。`audit` では更新しない。変更がなければ終了する。
 5. delta が非空 → その entry 群を **FOCUS** として worker を detach。worker は lock 下で
    対象 ID がまだ存在するか再確認する。
 
@@ -121,6 +121,7 @@ entry・MEMORY.md・AGENTS.md の変更は、すべて `dream-lib.sh` の `commi
 - frontmatter のない Markdown は全文が本文。CRLF、BOM、UTF-8 でないバイトを含む entry も扱い、本文の改行は変えない
 - 閉じる `---` がない、`---` の間に項目以外の文がある、`name` か `description` が複数行、NUL を含む、のどれかに当たる
   entry は変更せず、モデルにも送らず、処理済みにもしない。直せば次回の対象になる
+- リンクの追加・付け替えでは frontmatter をそのまま保つ。`flag` は既存の frontmatter のうち flag だけを変える
 - `flag`、`relink`、`new_body` のない `update` は、書き込む直前に元の本文がすべて残っていることを確かめ、欠けていれば見送る
 
 リンクは、その実行で統合・rename・削除した entry を指すものだけを書き換えます。存在しない entry への
@@ -133,13 +134,16 @@ bash agentops/scripts/tests/dream-worker-test.sh
 bash agentops/scripts/tests/dream-state-test.sh
 bash agentops/scripts/tests/dream-commit-test.sh
 bash agentops/scripts/tests/dream-body-test.sh
+bash agentops/scripts/tests/dream-type-test.sh
 ```
 
 fake claude バイナリで worker を直接駆動し、「モデル出力が null / 空 / 空白 / 非JSON /
 大幅短縮のとき対象 entry が byte 単位で不変」という回帰を固定します (jq + coreutils のみ、
 ネットワーク・実モデル不要)。`dream-commit-test.sh` は、実行中の編集・ロックの回収・強制終了・
 大文字小文字だけが違う名前を一時ディレクトリで再現します。`dream-body-test.sh` は、強制終了の後に本文が
-残っていないことを、ファイル名でなく本文の検索で確かめます。
+残っていないことを、ファイル名でなく本文の検索で確かめます。`dream-type-test.sh` は、Stop hook から書き込みまでを通し、
+非公開の entry が型の書き方によらず AGENTS.md に出ないことと、モデルが動かない間も索引とミラーが変更に追いつくことを
+確かめます。
 
 ## 脅威モデル要約
 
@@ -176,7 +180,10 @@ transcript を取り込まないため、典型的な間接プロンプトイン
 ```
 
 マーカーが1組あればその間を置換し、両方なければ末尾に追記します。
-片方だけ、重複、逆順の場合はそのファイルを変更しません。`user`、`feedback`、flag 済みの項目は除外します。AGENTS.md が VCS に commit される場合があるため、
+片方だけ、重複、逆順の場合はそのファイルを変更しません。`user`、`feedback`、型が不明な項目、flag 済みの項目は除外します。
+型は引用符とコメントを解釈して読み、4 つの型のどれかに一致しない、重複が食い違う、複数行にわたる、のどれかなら不明とします。
+モデルが `user`・`feedback`・不明の項目に `project`・`reference` を提案しても公開しません。型を読み取れない項目の統合は見送り、
+非公開・flag 済みの項目を含む統合の結果も公開しません。AGENTS.md が VCS に commit される場合があるため、
 mirror は `AGENTOPS_DREAM_MIRROR_AGENTS=0` で無効化できます。
 
 **制約**: mirror は durable サブセットのみ。完全な記憶は Claude 側の per-project ストアが

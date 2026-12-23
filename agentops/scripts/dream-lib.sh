@@ -274,36 +274,116 @@ fm_block() {
   ' "$1" 2>/dev/null
 }
 
+# scalar(S): the value of a one-line YAML scalar, quoted or plain. "odd" is set when
+# YAML would read S differently or not at all; the text is then kept as it stands.
+SCALAR_AWK='
+  function scalar(s,  q,out,i,c,d) {
+    odd=0
+    sub(/^[ \t]+/,"",s); sub(/[ \t\r]+$/,"",s)
+    q=substr(s,1,1)
+    if (q!="\"" && q!="\047") return s
+    for (i=2; i<=length(s); i++) {
+      c=substr(s,i,1); d=substr(s,i+1,1)
+      if (q=="\"" && c=="\\") {
+        if (d=="\"" || d=="\\") c=""; else odd=1
+        out=out c d; i++
+      } else if (c!=q) out=out c
+      else if (q=="\047" && d==q) { out=out c; i++ }
+      else if (substr(s,i+1) ~ /^([ \t]+#.*)?$/) return out
+      else break
+    }
+    odd=1
+    gsub(/^"|"$/,"",s)
+    return s
+  }
+'
+
 fm_field() {
   # fm_field FILE KEY (top-level scalar) -> value (trimmed, first match).
   local f="$1" k="$2"
-  fm_block "$f" | awk -v k="$k" '
-    $0 ~ "^"k"[[:space:]]*:" {
-      sub("^"k"[[:space:]]*:[[:space:]]*","",$0)
-      gsub(/^"|"$/,"",$0)
-      print; exit
+  fm_block "$f" | LC_ALL=C awk -v k="$k" "$SCALAR_AWK"'
+    $0 ~ "^"k"[ \t]*:" {
+      sub("^"k"[ \t]*:","",$0)
+      print scalar($0); exit
     }'
 }
 
 fm_type() {
-  # metadata.type (nested) OR top-level type fallback.
-  local f="$1" t
-  t=$(fm_block "$f" | awk '
-    /^metadata[[:space:]]*:/ {m=1; next}
-    m && /^[^[:space:]]/ {m=0}
-    m && /^[[:space:]]+type[[:space:]]*:/ {
-      sub(/^[[:space:]]+type[[:space:]]*:[[:space:]]*/,"",$0)
-      gsub(/^"|"$/,"",$0); print; exit
-    }')
-  [ -n "$t" ] || t=$(fm_field "$f" type)
-  printf '%s' "$t"
+  # metadata.type, or the top-level type without one:
+  #   user|feedback|project|reference   the type
+  #   (nothing)                         the entry has no type
+  #   ?                                 it has one that is not exactly one of these
+  # Only project and reference are public, so a doubtful type must never read as one.
+  fm_block "$1" | LC_ALL=C awk "$SCALAR_AWK"'
+    function seen(s) {
+      if (s !~ /^[ \t]*["\047]/) sub(/[ \t]+#.*$/,"",s)
+      s=scalar(s)
+      if (odd) s="?"
+      if (s !~ /^(user|feedback|project|reference)$/ || (type!="" && type!=s)) s="?"
+      type=s
+    }
+    /^[ \t]*(#.*)?$/ { next }
+    { match($0,/^[ \t]*/); depth=RLENGTH }
+    # A deeper line below a type belongs to its value.
+    typed && depth>at { type="?" }
+    { typed=0 }
+    # A sequence under metadata is not a mapping, even with an unindented dash.
+    meta && (!inner || depth<=inner) && /^[ \t]*-([ \t]|$)/ { type="?"; meta=0; next }
+    depth==0 {
+      meta=0; inner=0
+      if ($0 ~ /^["\047]?metadata["\047]?[ \t]*:/) {
+        sub(/^[^:]*:[ \t]*/,"")
+        if ($0=="" || $0 ~ /^#/) meta=1
+        else type="?"
+        next
+      }
+    }
+    meta && !inner { inner=depth }
+    (depth==0 || (meta && depth==inner)) && /^[ \t]*["\047]?type["\047]?[ \t]*:/ {
+      if ($0 !~ /^[ \t]*(type|"type"|\047type\047)[ \t]*:[ \t]/) type="?"
+      typed=1; at=depth
+      sub(/^[^:]*:/,""); seen($0)
+    }
+    END { printf "%s", type }'
+}
+
+settled_type() {
+  # settled_type CURRENT PROPOSED -> the type to write. The model may correct a type,
+  # but not make an entry public that was private or whose type is unknown.
+  case "$1:$2" in
+    *:user|*:feedback|project:project|project:reference|reference:project|reference:reference) printf '%s' "$2" ;;
+    *) printf '%s' "$1" ;;
+  esac
 }
 
 fm_flagged() {
   # prints "1" if the entry is flagged (metadata.flagged: true or flagged: true).
-  local f="$1" v
-  v=$(fm_block "$f" | grep -Eo 'flagged[[:space:]]*:[[:space:]]*true' | head -n1)
-  [ -n "$v" ] && printf '1' || printf '0'
+  if fm_block "$1" | grep -Eiq "flagged[\"']?[[:space:]]*:[[:space:]]*[\"']?(true|yes)"; then printf '1'; else printf '0'; fi
+}
+
+fm_front() {
+  # fm_front FILE [flag] -> FILE up to its closing fence, byte for byte. With "flag",
+  # only metadata.flagged is set to true. Prints nothing without frontmatter.
+  LC_ALL=C awk -v flag="${2:-}" '{ raw=$0 }'"$FM_AWK"'
+    NR==1 { if (!fence($0)) exit; print raw; next }
+    fence($0) {
+      cr=(raw ~ /\r$/) ? "\r" : ""
+      if (flag!="") {
+        for (i=1; i<=n; i++) if (line[i] ~ /^[ \t]*["\047]?flagged["\047]?[ \t]*:/) {
+          sub(/:.*/,": true" cr,line[i]); flag=""
+        }
+        for (i=1; i<n && flag!=""; i++)
+          if (line[i] ~ /^metadata[ \t]*:[ \t\r]*(#.*)?$/ && match(line[i+1],/^[ \t]+[^ \t\r-]/)) {
+            line[i]=line[i] "\n" substr(line[i+1],1,RLENGTH-1) "flagged: true" cr; flag=""
+          }
+        if (flag!="") line[++n]="flagged: true" cr
+      }
+      for (i=1; i<=n; i++) print line[i]
+      print raw
+      exit
+    }
+    { line[++n]=raw }
+  ' "$1" 2>/dev/null
 }
 
 entry_name_of() {
@@ -403,15 +483,27 @@ fingerprint_delta() {
   comm -23 <(sort "$cur") <(sort "$old") | awk -F'\t' '{print $1}' | sort -u
 }
 
+listing_version() {
+  # One hash over everything that the index and the mirror are made from. The body counts,
+  # because a secret in it keeps an entry out of the mirror. Text that no list shows
+  # unmasked is masked here too.
+  local f
+  entry_files "$1" | while IFS= read -r f; do
+    printf '%s\n' "$f"
+    LC_ALL=C redact 2>/dev/null <"$f"
+    fm_block "$f" | redact_write
+  done | hash_stdin
+}
+
 lists_stale() {
   # lists_stale STATE_DIR MEMDIR -> rc 0 if the index and mirror must be rebuilt.
-  # They list entries that the model has not processed yet, so the fingerprint cannot
-  # tell. "listed" holds the ids they show; "unlisted" exists from the first change
-  # until they are rebuilt.
-  local listed="$1/listed"
+  # They show entries that the model has not processed yet, so the fingerprint cannot
+  # tell. "listed" holds the listing_version they show; "unlisted" exists from the first
+  # change until they are rebuilt. Audit mode changes no list.
+  [ "$(cfg_promote)" != "audit" ] || return 1
   [ ! -f "$1/unlisted" ] || return 0
-  [ -f "$listed" ] || listed="$1/fingerprint"
-  [ -s "$listed" ] && comm -23 <(cut -f1 "$listed" | sort) <(entry_ids "$2") | grep -q .
+  if [ -f "$1/listed" ]; then [ "$(cat "$1/listed")" != "$(listing_version "$2")" ]
+  else [ -s "$1/fingerprint" ]; fi
 }
 
 # --------------------------------------------------------------------------
