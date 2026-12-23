@@ -10,7 +10,7 @@
 # Responsibilities:
 #   1. kill switch / prereqs / loop guard.
 #   2. require a herdr session (recovery needs the socket actuator).
-#   3. detect a no-fallback refusal on the last typed turn; else exit.
+#   3. detect a model refusal with or without fallback on the last typed turn; else exit.
 #   4. enforce the per-session retry cap.
 #   5. capture the reprompt text, acquire a lock, detach the worker, exit 0.
 #
@@ -46,7 +46,7 @@ herdr_ok || { log "skip: not in a herdr session"; exit 0; }
 
 # Detect the refusal state before spending any more effort.
 transcript_refused "$TRANSCRIPT" || exit 0
-log "detected no-fallback refusal (session=$SESSION_ID)"
+log "detected model refusal (session=$SESSION_ID)"
 
 # Resolve the target pane now (fail closed if we cannot).
 PANE=$(herdr_pane_for_session "$SESSION_ID") || { log "skip: cannot resolve pane"; exit 0; }
