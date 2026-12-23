@@ -29,7 +29,7 @@
     {
       "name": "fable-guard",
       "source": "./fable-guard",
-      "description": "Auto-recover from Fable 5 no-fallback refusals via a Stop hook that drives /compact + reprompt through the herdr socket API"
+      "description": "Auto-recover from Fable 5 refusal events with or without fallback via a Stop hook that drives /compact + reprompt through the herdr socket API"
     }
   ]
 }
