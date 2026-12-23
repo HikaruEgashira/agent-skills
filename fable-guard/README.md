@@ -19,6 +19,7 @@ Stop hook
        ├─ require a herdr session (HERDR_ENV + live socket)
        ├─ detect: last "promptSource: typed" turn was answered with a
        │          system entry subtype "model_refusal_no_fallback"
+       │          or "model_refusal_fallback"
        ├─ enforce a per-prompt retry cap (default 2)
        └─ detach → refusal-recover.sh   (background worker)
                      ├─ herdr agent wait <pane> --status idle

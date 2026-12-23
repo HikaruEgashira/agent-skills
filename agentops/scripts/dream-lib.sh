@@ -2,7 +2,7 @@
 # agentops dreaming -- shared library sourced by dispatcher (dream.sh) and worker (dream-worker.sh).
 #
 # Design constraints (verified ground truth):
-#   - bash 3.2 safe: no associative arrays, no mapfile, no `${var^^}`, no process-substitution reliance.
+#   - bash 3.2 safe: no associative arrays, no mapfile, no `${var^^}`, uses process substitution for comm.
 #   - runtime deps: jq + coreutils only. No python/yq/shellcheck at runtime.
 #   - every helper is fail-safe; callers always exit 0.
 #

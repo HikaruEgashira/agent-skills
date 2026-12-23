@@ -208,7 +208,7 @@ Define an agent in `.claude/agents/{name}.md` and invoke it with `subagent_type:
 | Design/planning only | **`Plan`** | keeps focus on analysis, blocks code changes |
 | Implementation that edits files | **custom type** | full tool access + specialized instructions |
 
-**Principle:** Define every agent as a `.claude/agents/{name}.md` file — even for built-in types. The file declares the role, principles, and protocols. Only a file persists for reuse next session, and only a stated Team Communication Protocol guarantees collaboration quality.
+**Agent definitions:** A custom agent stores its role, principles, and communication protocol in `.claude/agents/{name}.md` for reuse across sessions. Built-in agents take task-specific instructions in the prompt.
 
 **Model:** Every agent uses `model: "opus"`. Always pass `model: "opus"` when calling the Agent tool.
 
