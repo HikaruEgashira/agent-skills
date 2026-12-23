@@ -49,8 +49,7 @@ case "$ARGUMENTS" in *audit*) export AGENTOPS_DREAM_PROMOTE=audit ;; esac
 # /dream bypasses the delta gate: FOCUS = the whole store. Write every id to the
 # active delta file the worker re-reads under the lock (TOCTOU recheck).
 LOCKDIR="$(lock_acquire "$MEMDIR")" || { echo "another dream is running (lock held)"; exit 0; }
-trap 'lock_release "$LOCKDIR"; rm -f "$RT_DELTA"' EXIT
-RT_DELTA="${STATE_DIR}/delta.active"
+RT_DELTA=$(mktemp "${STATE_DIR}/delta.XXXXXX") || { lock_release "$LOCKDIR"; exit 0; }
 fingerprint "$MEMDIR" | awk -F'\t' '{print $1}' > "$RT_DELTA"
 
 # Env var names MUST match what dream-worker.sh reads (see AGENTOPS_RT_* there).
@@ -76,4 +75,4 @@ echo "dream finished. log: ~/.claude/agentops/dream.log"
 - refinement-only: transcript を読まず、ストアに無い事実は導入しない。
 - delete は高信頼 (>= max(threshold, 0.85)) のみ。下回れば flag に降格。
 - 既存ファイルの `.bak` 作成を試み、失敗しても atomic 書き込みを続ける。
-- AGENTS.md / MEMORY.md の管理ブロックは開始・終了マーカーの順序と一意性を検証しない。重複や逆転があると管理対象外の行も失われ得る。
+- AGENTS.md / MEMORY.md の管理マーカーが片方だけ、重複、逆順の場合はそのファイルの更新を見送る。

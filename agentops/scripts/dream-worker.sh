@@ -55,42 +55,48 @@ FOCUS_F="${WORK}/focus.txt"           # focus ids only (delta)
 DESTRUCTIVE_COUNT=0
 
 # --- finalizers (defined BEFORE first use) --------------------------------
-finalize_fp_only() {
-  # advance fingerprint from current disk state (used when nothing applied or
-  # in apply mode after edits). NOT called in AUDIT mode.
-  [ -n "$STATE_DIR" ] || return 0
-  fingerprint "$MEMDIR" >"${STATE_DIR}/fingerprint" 2>/dev/null || true
-}
-
+SENT_F="$WORK/sent"
+: >"$SENT_F"
 finalize() {
-  # apply-mode finalize: bump rate counters + advance fingerprint.
-  rate_record "$MEMDIR"
-  finalize_fp_only
+  local old="$STATE_DIR/fingerprint" tmp
+  [ -s "$SENT_F" ] && rate_record "$MEMDIR"
+  [ -d "$LOCKDIR" ] || return 1
+  tmp=$(mktemp "$STATE_DIR/fp.next.XXXXXX") || return 1
+  # Preserve the old version of unseen entries and drop deleted ids. Never
+  # acknowledge an unseen edit merely because its id was in the original delta.
+  fingerprint "$MEMDIR" >"$WORK/after" || return 1
+  [ -f "$old" ] || old=/dev/null
+  if [ -f "$WORK/created" ]; then cat "$WORK/created" >>"$SENT_F"; fi
+  awk -F '\t' '
+    FILENAME==ARGV[1] { seen[$1]=1; next }
+    FILENAME==ARGV[2] { prev[$1]=$0; next }
+    $1 in seen { print; next }
+    $1 in prev { print prev[$1] }
+  ' "$SENT_F" "$old" "$WORK/after" >"$tmp" &&
+    mv -f "$tmp" "$STATE_DIR/fingerprint"
 }
 
 cleanup() {
   rm -rf "$WORK" 2>/dev/null || true
   [ -n "$DELTA_FILE" ] && rm -f "$DELTA_FILE" 2>/dev/null || true
   lock_release "$LOCKDIR"
-  # keep BACKUP_DIR for forensic rollback; prune only on clean success path.
 }
 
 bail() {
   # bail MESSAGE -- log, advance rate (so a failing model call still rate-limits),
   # release, exit 0. Does NOT advance fingerprint (so the same delta retries).
   log "bail: $*"
-  rate_record "$MEMDIR"
-  cleanup
+  [ -d "$LOCKDIR" ] && rate_record "$MEMDIR"
   exit 0
 }
 
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 0' INT TERM
 
 # --- sanity ----------------------------------------------------------------
 [ -n "$MEMDIR" ] && [ -d "$MEMDIR" ] || { log "worker: no memdir"; exit 0; }
-[ -n "$CLAUDE_BIN" ] && [ -x "$CLAUDE_BIN" ] || bail "claude bin missing"
-[ -f "$PROMPT_FILE" ] || bail "prompt file missing"
-command -v jq >/dev/null 2>&1 || bail "jq missing"
+[ -d "$LOCKDIR" ] || exit 0
+fingerprint "$MEMDIR" >"$WORK/before" || exit 0
 
 # ==========================================================================
 # Phase 1: build working set
@@ -133,7 +139,11 @@ if [ -n "$DELTA_FILE" ] && [ -s "$DELTA_FILE" ]; then
   done <"$DELTA_FILE"
 fi
 sort -u -o "$FOCUS_F" "$FOCUS_F" 2>/dev/null || true
-[ -s "$FOCUS_F" ] || { log "worker: focus empty after TOCTOU recheck"; finalize_fp_only; exit 0; }
+OPCOUNT=0
+if [ -s "$FOCUS_F" ]; then
+[ -n "$CLAUDE_BIN" ] && [ -x "$CLAUDE_BIN" ] || bail "claude bin missing"
+[ -f "$PROMPT_FILE" ] || bail "prompt file missing"
+command -v jq >/dev/null 2>&1 || bail "jq missing"
 
 # selected = focus + 1-hop neighbors (links out of focus AND links into focus)
 # + a capped set of duplicate candidates. Parse links only as the safe-charset
@@ -189,7 +199,7 @@ fi
 
 sort -u -o "$SELECTED_F" "$SELECTED_F" 2>/dev/null || true
 
-id_in_workingset() { grep -qxF "$1" "$SELECTED_F"; }
+id_in_workingset() { grep -qxF -- "$1" "$SENT_F"; }
 id_is_focus()      { grep -qxF "$1" "$FOCUS_F"; }
 
 # ==========================================================================
@@ -215,7 +225,7 @@ emit_entry() {
     printf -- '--- body ---\n'
     body_of "$f"
     printf '\n<<<END id=%s>>>\n\n' "$id"
-  } | redact >>"$DATA_F"
+  } | redact >"$WORK/entry"
 }
 
 # emit selected entries until MAX_BYTES, focus first.
@@ -223,25 +233,29 @@ TRUNCATED=0
 emit_capped() {
   local id sz
   while IFS= read -r id; do
-    emit_entry "$id"
-    sz=$(wc -c <"$DATA_F" 2>/dev/null | tr -dc '0-9')
-    [ -n "$sz" ] || sz=0
-    if [ "$sz" -gt "$MAX_BYTES" ]; then TRUNCATED=1; break; fi
+    [ -n "$(file_for_id "$id")" ] || continue
+    emit_entry "$id" || bail "entry read failed"
+    sz=$(wc -c <"$WORK/entry")
+    if [ "$((USED + sz))" -gt "$MAX_BYTES" ]; then TRUNCATED=1; continue; fi
+    cat "$WORK/entry" >>"$DATA_F" || bail "payload write failed"
+    printf '%s\n' "$id" >>"$SENT_F"
+    USED=$((USED + sz))
   done
 }
-# focus first, then the rest of selected.
+USED=0
 emit_capped <"$FOCUS_F"
-if [ "$TRUNCATED" = "0" ]; then
-  grep -vxF -f "$FOCUS_F" "$SELECTED_F" 2>/dev/null | emit_capped
-fi
+[ -s "$SENT_F" ] || bail "no focus entry fits the payload"
+emit_capped < <(grep -vxF -f "$FOCUS_F" "$SELECTED_F")
 
-# append the MEMORY.md index (managed block region only is fine to include whole).
 if [ -f "${MEMDIR}/MEMORY.md" ]; then
   {
     printf '\n<<<MEMORY_INDEX truncated=%s>>>\n' "$TRUNCATED"
     redact <"${MEMDIR}/MEMORY.md"
     printf '\n<<<END_MEMORY_INDEX>>>\n'
-  } >>"$DATA_F"
+  } >"$WORK/index-data"
+  if [ "$((USED + $(wc -c <"$WORK/index-data")))" -le "$MAX_BYTES" ]; then
+    cat "$WORK/index-data" >>"$DATA_F"
+  fi
 fi
 
 # Build the full prompt = system rules + DATA. The model gets DATA as data.
@@ -352,8 +366,7 @@ if [ "$PROMOTE" = "audit" ]; then
   cp -f "$OPS_F" "${SDIR}/ops-${STAMP}.json" 2>/dev/null || true
   log "audit: staged ${OPCOUNT} ops to ${SDIR}/ops-${STAMP}.json (memory untouched, fingerprint NOT advanced)"
   # rate-record so audit also respects min-interval; do not advance fp.
-  rate_record "$MEMDIR"
-  cleanup
+  [ -d "$LOCKDIR" ] && rate_record "$MEMDIR"
   exit 0
 fi
 
@@ -429,7 +442,10 @@ write_entry() {
   } | atomic_write "$dest"
   local rc=$?
   rm -f "$bf" 2>/dev/null
-  [ "$rc" = "0" ] && index_upsert "$slug" "$dest"
+  if [ "$rc" = "0" ]; then
+    index_upsert "$slug" "$dest"
+    printf '%s\n' "$slug" >>"$WORK/created"
+  fi
   return $rc
 }
 
@@ -474,6 +490,10 @@ set_flag_on() {
   rm -f "$bf" 2>/dev/null
 }
 
+[ -d "$LOCKDIR" ] || exit 0
+fingerprint "$MEMDIR" >"$WORK/current" || bail "cannot verify versions"
+cmp -s "$WORK/before" "$WORK/current" || bail "memory changed during inference"
+
 # iterate ops by index (no word-splitting on op contents).
 i=0
 while [ "$i" -lt "$OPCOUNT" ]; do
@@ -488,13 +508,18 @@ while [ "$i" -lt "$OPCOUNT" ]; do
 
   # collect target ids WITHOUT word-splitting (newline-delimited via temp).
   TGT_F="${WORK}/tgt.txt"
-  printf '%s' "$OP" | jq -r '.target_ids[]? // empty' >"$TGT_F" 2>/dev/null
+  printf '%s' "$OP" | jq -er '
+    .op as $op | .target_ids |
+    select(type=="array" and length>0 and all(.[]; type=="string" and test("^[A-Za-z0-9_][A-Za-z0-9._-]*$") and (test("[\\r\\n]")|not))) |
+    select(if $op=="merge" then length>=2 and (unique|length)==length
+           elif $op=="flag" then true else length==1 end) | .[]
+  ' >"$TGT_F" 2>/dev/null || continue
 
   # validate: every target must be in the working set.
   bad=0
   while IFS= read -r t; do
     [ -n "$t" ] || continue
-    id_in_workingset "$t" || { bad=1; break; }
+    is_safe_id "$t" && id_in_workingset "$t" && [ -f "$(file_for_id "$t")" ] || { bad=1; break; }
   done <"$TGT_F"
   if [ "$bad" = "1" ]; then
     log "op[$((i-1))] $op: target outside working set -> skip"
@@ -641,17 +666,10 @@ EOF
       ;;
 
     merge)
-      # merge losers into a survivor. survivor = .new_name (slug) or first target.
-      # Removes the survivor's OLD file if its slug changes, and removes each
-      # loser file; redirects links. DELETE bar; requires a focus target.
-      survivor_name=$(printf '%s' "$OP" | jq -r '.new_name // empty')
-      first=$(head -n1 "$TGT_F"); [ -n "$first" ] || continue
-      if [ -n "$survivor_name" ]; then
-        survivor=$(slugify "$survivor_name")
-      else
-        survivor="$first"
-      fi
-      is_safe_id "$survivor" || { log "op[$((i-1))] merge unsafe survivor -> skip"; continue; }
+      # The survivor must be a distinct, sent target, never a third file.
+      first=$(head -n1 "$TGT_F")
+      survivor=$(printf '%s' "$OP" | jq -er '.new_name | select(type=="string" and (test("[\\r\\n]")|not))') || continue
+      grep -qxF -- "$survivor" "$TGT_F" || continue
 
       # secret gate.
       probe=$(printf '%s' "$OP" | jq -r '[.new_name,.new_frontmatter.name,.new_frontmatter.description,.new_body]|map(select(.!=null))|join("\n")')
@@ -701,14 +719,6 @@ EOF
       fi
 
       if write_entry "$name" "$desc" "$typ" "false" "$survivor" <"$bf"; then
-        # if the survivor's OLD file had a different slug, remove it.
-        if [ -n "$sf" ]; then
-          old_survivor_slug=$(entry_id_of "$sf")
-          if [ "$old_survivor_slug" != "$survivor" ]; then
-            atomic_rm "$sf"; index_drop "$old_survivor_slug"
-            rewrite_links "$old_survivor_slug" "$survivor"
-          fi
-        fi
         # remove each loser, redirect its links to survivor.
         while IFS= read -r t; do
           [ -n "$t" ] || continue
@@ -728,7 +738,7 @@ EOF
     delete)
       # delete an entry. DELETE bar; default-safe = downgrade to flag.
       t=$(head -n1 "$TGT_F"); [ -n "$t" ] || continue
-      if [ "$any_focus" != "1" ]; then log "op[$((i-1))] delete non-focus -> flag"; set_flag_on "$t" "dreaming: delete suggested (non-focus)"; continue; fi
+      [ "$any_focus" = "1" ] || continue
       if [ "$DESTRUCTIVE_COUNT" -ge "$MAX_DESTRUCTIVE" ]; then log "op[$((i-1))] delete cap -> flag"; set_flag_on "$t" "dreaming: delete suggested (cap)"; continue; fi
       if [ "$cc" -lt "$DELETE_BAR" ]; then
         log "op[$((i-1))] delete conf<$DELETE_BAR -> flag"
@@ -792,11 +802,13 @@ prune_links() {
   done
 }
 prune_links
+fi
+[ "$PROMOTE" != "audit" ] && [ -d "$LOCKDIR" ] || exit 0
 
 # rebuild MEMORY.md managed index block (desc redacted; slug-safe tokens).
 memory_index_sync() {
   local body f id name desc typ
-  body=$(mktemp "${WORK}/midx.XXXXXX") || return 0
+  body=$(mktemp "${WORK}/midx.XXXXXX") || return 1
   {
     printf '# Memory Index\n\n'
     for f in "$MEMDIR"/*.md; do
@@ -809,10 +821,10 @@ memory_index_sync() {
       printf -- '- [[%s]] (%s) — %s\n' "$id" "$typ" "$desc"
     done
   } >"$body"
-  managed_block_upsert "${MEMDIR}/MEMORY.md" "$INDEX_START" "$INDEX_END" <"$body"
+  managed_block_upsert "${MEMDIR}/MEMORY.md" "$INDEX_START" "$INDEX_END" <"$body" || return 1
   rm -f "$body" 2>/dev/null
 }
-memory_index_sync
+memory_index_sync || { log "index sync failed"; exit 0; }
 
 # mirror durable, unflagged project|reference entries to AGENTS.md.
 # Fail-closed: skip any entry whose mirrored content trips secret_present.
@@ -836,7 +848,7 @@ mirror_agents() {
   [ -d "$cwd_root" ] || { log "mirror: cwd root absent ($cwd_root) -> skip"; return 0; }
   agents="${cwd_root}/AGENTS.md"
 
-  body=$(mktemp "${WORK}/mir.XXXXXX") || return 0
+  body=$(mktemp "${WORK}/mir.XXXXXX") || return 1
   {
     printf '# Project memory (managed by agentops dreaming — do not edit between markers)\n\n'
     for f in "$MEMDIR"/*.md; do
@@ -857,16 +869,15 @@ mirror_agents() {
       printf -- '## %s ([[%s]])\n%s\n\n' "$(printf '%s' "$name" | redact)" "$id" "$(printf '%s' "$desc" | redact)"
     done
   } >"$body"
-  managed_block_upsert "$agents" "$MIRROR_START" "$MIRROR_END" <"$body"
+  managed_block_upsert "$agents" "$MIRROR_START" "$MIRROR_END" <"$body" || return 1
   rm -f "$body" 2>/dev/null
   log "mirror: updated $agents"
 }
-mirror_agents
+mirror_agents || { log "mirror sync failed"; exit 0; }
 
 # ==========================================================================
 # finalize: advance fingerprint from post-edit disk + bump rate counters.
 # ==========================================================================
 finalize
 log "done: applied=$DESTRUCTIVE_COUNT destructive (of $OPCOUNT ops), backups=$BACKUP_DIR"
-cleanup
 exit 0

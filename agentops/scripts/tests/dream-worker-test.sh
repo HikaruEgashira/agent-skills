@@ -22,7 +22,7 @@ SANDBOX=$(mktemp -d "${TMPDIR:-/tmp}/agentops-dream-test.XXXXXX") || exit 1
 trap 'rm -rf "$SANDBOX"' EXIT INT TERM
 
 # Sandbox HOME so logs/state never touch the real ~/.claude.
-export HOME="$SANDBOX/home"
+export HOME="$SANDBOX/home" TMPDIR="$SANDBOX"
 MEMDIR="$SANDBOX/memory"
 STATE_DIR="$SANDBOX/state"
 mkdir -p "$HOME" "$MEMDIR" "$STATE_DIR"

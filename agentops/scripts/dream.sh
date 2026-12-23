@@ -9,9 +9,9 @@
 #
 # Responsibilities:
 #   1. kill switch / loop guard / prereqs.
-#   2. resolve memory dir; require it to exist and be non-empty.
+#   2. resolve memory dir; require it to exist.
 #   3. rate gate.
-#   4. NEW-MEMORY trigger gate via fingerprint delta (empty -> commit fp, exit).
+#   4. fingerprint delta (deletions only -> refresh derived files without a model).
 #   5. acquire lock, detach worker (nohup+disown, no setsid), exit 0.
 #
 # The dispatcher NEVER calls the model. It passes ONLY paths/ids to the worker
@@ -50,21 +50,8 @@ MEMDIR=$(memory_dir_from_cwd "$CWD" 2>/dev/null)
 [ -n "$MEMDIR" ] || { log "skip: no memory dir (cwd empty)"; exit 0; }
 [ -d "$MEMDIR" ] || { log "skip: memory dir absent: $MEMDIR"; exit 0; }
 
-# any *.md other than MEMORY.md?
-HAVE_ENTRY=0
-for f in "$MEMDIR"/*.md; do
-  [ -e "$f" ] || continue
-  case "$(basename "$f")" in MEMORY.md) continue ;; esac
-  HAVE_ENTRY=1; break
-done
-[ "$HAVE_ENTRY" = "1" ] || { log "skip: no memory entries in $MEMDIR"; exit 0; }
-
-# --- rate gate -------------------------------------------------------------
-rate_ok "$MEMDIR" || { log "skip: rate gate ($MEMDIR)"; exit 0; }
-
-# --- resolve claude bin (fail closed if absent) ----------------------------
-CLAUDE_BIN=$(claude_bin) || { log "skip: claude binary not found"; exit 0; }
-
+# Resolve and rate-limit the model only when there is work for it.
+CLAUDE_BIN=""
 # --- trigger gate: fingerprint delta ---------------------------------------
 STATE_DIR=$(state_dir_for "$MEMDIR")
 mkdir -p "$STATE_DIR" 2>/dev/null || true
@@ -75,22 +62,24 @@ DELTA_F=$(mktemp "${STATE_DIR}/fp.delta.XXXXXX" 2>/dev/null) || { rm -f "$FP_CUR
 fingerprint "$MEMDIR" >"$FP_CUR" 2>/dev/null
 fingerprint_delta "$FP_CUR" "$FP_OLD" >"$DELTA_F" 2>/dev/null
 
-if [ ! -s "$DELTA_F" ]; then
-  # no new/changed entries -> no dream. Commit current fp so the baseline
-  # stays fresh, then exit.
-  cp -f "$FP_CUR" "$FP_OLD" 2>/dev/null || true
-  rm -f "$FP_CUR" "$DELTA_F" 2>/dev/null || true
-  log "no-op: empty delta ($MEMDIR)"
+if [ ! -s "$DELTA_F" ] && { [ ! -f "$FP_OLD" ] || cmp -s "$FP_CUR" "$FP_OLD"; }; then
+  rm -f "$FP_CUR" "$DELTA_F"
   exit 0
 fi
 
-# --- acquire lock ----------------------------------------------------------
-LOCKDIR=$(lock_acquire "$MEMDIR") || { log "skip: lock busy ($MEMDIR)"; rm -f "$FP_CUR" "$DELTA_F" 2>/dev/null; exit 0; }
-
-# Hand the delta file to the worker (do NOT remove it here).
-RT_DELTA="${STATE_DIR}/delta.active"
-mv -f "$DELTA_F" "$RT_DELTA" 2>/dev/null || cp -f "$DELTA_F" "$RT_DELTA" 2>/dev/null
-rm -f "$FP_CUR" 2>/dev/null || true
+if [ -s "$DELTA_F" ]; then
+  if ! rate_ok "$MEMDIR" || ! CLAUDE_BIN=$(claude_bin); then
+    # A deletion may coincide with a deferred addition. Refresh only the index.
+    if [ ! -s "$FP_OLD" ] || ! comm -23 <(cut -f1 "$FP_OLD" | sort) <(cut -f1 "$FP_CUR" | sort) | grep -q .; then
+      rm -f "$FP_CUR" "$DELTA_F"
+      exit 0
+    fi
+    : >"$DELTA_F"
+  fi
+fi
+LOCKDIR=$(lock_acquire "$MEMDIR") || { rm -f "$FP_CUR" "$DELTA_F"; exit 0; }
+RT_DELTA="$DELTA_F"
+rm -f "$FP_CUR"
 
 # --- detach worker ---------------------------------------------------------
 # Pass ONLY safe scalars (paths/ids) via env. No content interpolation.
