@@ -13,8 +13,8 @@ agentops dreaming の精緻化パスを **今すぐ 1 回** 実行します。�
 
 1. `${CLAUDE_PLUGIN_ROOT}` または agentops プラグインの `scripts/` を解決する。
 2. `scripts/dream-lib.sh` の `memory_dir_from_cwd "$CWD"` で保存先を解決する。
-   `AGENTOPS_DREAM_MEMORY_DIR` があれば優先し、既定では cwd の `/` と `.` を
-   `-` に置換する。解決したディレクトリが無ければ「整理対象なし」と報告して終了。
+   `AGENTOPS_DREAM_MEMORY_DIR` があれば優先し、既定では cwd の英数字以外の文字を
+   すべて `-` に置換する。解決したディレクトリが無ければ「整理対象なし」と報告して終了。
 3. worker を **同期** (前景) で起動し、メモリディレクトリ全体を FOCUS として精緻化させる。
    delta gate はバイパスするが、その他の安全機構 (lock / evidence threshold / .bak の作成試行 + atomic /
    secret redaction / 最小権限モデル呼び出し / audit モード) は全て有効。
@@ -74,5 +74,6 @@ echo "dream finished. log: ~/.claude/agentops/dream.log"
 
 - refinement-only: transcript を読まず、ストアに無い事実は導入しない。
 - delete は高信頼 (>= max(threshold, 0.85)) のみ。下回れば flag に降格。
+- 書き込みの直前に、ロックの所有と変更先の版を確かめる。モデルに送っていない entry と、送った後に編集された entry は変えない。
 - 既存ファイルの `.bak` 作成を試み、失敗しても atomic 書き込みを続ける。
 - AGENTS.md / MEMORY.md の管理マーカーが片方だけ、重複、逆順の場合はそのファイルの更新を見送る。

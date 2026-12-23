@@ -117,6 +117,7 @@ means KEEP the existing body unchanged — never emit the string "null", an empt
 string, or a body that drops existing content you were not explicitly refining
 (the applier rejects empty or drastically-shrunk bodies). Use `relink` with `links` (a
 list of ids) to append a Related section.
-Drop self-links and dangling links.
+Do not add self-links or links to ids that do not exist. Keep existing
+`[[name]]` links without an entry: they mark entries planned for later.
 
 Respond now with the single JSON object only.

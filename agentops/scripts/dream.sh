@@ -11,7 +11,7 @@
 #   1. kill switch / loop guard / prereqs.
 #   2. resolve memory dir; require it to exist.
 #   3. rate gate.
-#   4. fingerprint delta (deletions only -> refresh derived files without a model).
+#   4. fingerprint delta (deletions only -> refresh the index and mirror without a model).
 #   5. acquire lock, detach worker (nohup+disown, no setsid), exit 0.
 #
 # The dispatcher NEVER calls the model. It passes ONLY paths/ids to the worker
@@ -62,20 +62,23 @@ DELTA_F=$(mktemp "${STATE_DIR}/fp.delta.XXXXXX" 2>/dev/null) || { rm -f "$FP_CUR
 fingerprint "$MEMDIR" >"$FP_CUR" 2>/dev/null
 fingerprint_delta "$FP_CUR" "$FP_OLD" >"$DELTA_F" 2>/dev/null
 
-if [ ! -s "$DELTA_F" ] && { [ ! -f "$FP_OLD" ] || cmp -s "$FP_CUR" "$FP_OLD"; }; then
-  rm -f "$FP_CUR" "$DELTA_F"
-  exit 0
+# The index and mirror list entries that the model has not processed yet, so the
+# fingerprint cannot tell when they are stale. "listed" holds the ids they show;
+# "unlisted" exists from the first change until they are rebuilt.
+LISTED="${STATE_DIR}/listed"
+[ -f "$LISTED" ] || LISTED="$FP_OLD"
+REFRESH=0
+if [ -f "${STATE_DIR}/unlisted" ]; then REFRESH=1
+elif [ -s "$LISTED" ] && comm -23 <(cut -f1 "$LISTED" | sort) <(cut -f1 "$FP_CUR" | sort) | grep -q .; then REFRESH=1
 fi
 
-if [ -s "$DELTA_F" ]; then
-  if ! rate_ok "$MEMDIR" || ! CLAUDE_BIN=$(claude_bin); then
-    # A deletion may coincide with a deferred addition. Refresh only the index.
-    if [ ! -s "$FP_OLD" ] || ! comm -23 <(cut -f1 "$FP_OLD" | sort) <(cut -f1 "$FP_CUR" | sort) | grep -q .; then
-      rm -f "$FP_CUR" "$DELTA_F"
-      exit 0
-    fi
-    : >"$DELTA_F"
-  fi
+if [ -s "$DELTA_F" ] && { ! rate_ok "$MEMDIR" || ! CLAUDE_BIN=$(claude_bin); }; then
+  # The model has to wait; a refresh does not.
+  : >"$DELTA_F"
+fi
+if [ ! -s "$DELTA_F" ] && [ "$REFRESH" = 0 ]; then
+  rm -f "$FP_CUR" "$DELTA_F"
+  exit 0
 fi
 LOCKDIR=$(lock_acquire "$MEMDIR") || { rm -f "$FP_CUR" "$DELTA_F"; exit 0; }
 RT_DELTA="$DELTA_F"

@@ -173,11 +173,13 @@ timeout_bin() {
 # --------------------------------------------------------------------------
 
 sanitize_cwd() {
-  # absolute cwd -> Claude Code project-dir slug. Claude encodes both '/' and
-  # '.' as '-' (e.g. /U/ghq/github.com/x -> -U-ghq-github-com-x), so we MUST
-  # replace both or the derived memory dir misses every path containing a dot
-  # (github.com, *.com, version dirs) and the Stop-hook gate silently no-ops.
-  printf '%s' "$1" | sed -e 's#[/.]#-#g'
+  # absolute cwd -> Claude Code project-dir slug. Claude replaces every character
+  # except ASCII letters and digits with one '-' per UTF-16 unit, so '/', '.',
+  # '_', spaces and Japanese all count. Missing one of them derives a directory
+  # that does not exist, and the Stop hook silently does nothing.
+  jq -rn --arg s "$1" '[$s | explode[] |
+    if (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or (. >= 97 and . <= 122) then [.] | implode
+    elif . > 65535 then "--" else "-" end] | join("")'
 }
 
 memory_dir_from_cwd() {
@@ -291,23 +293,51 @@ body_of() {
 }
 
 # --------------------------------------------------------------------------
+# versions
+#   version_of  raw content; decides whether a file is still the one we read.
+#   digest_of   content with secrets masked; what the fingerprint stores.
+# --------------------------------------------------------------------------
+
+hash_stdin() {
+  local h
+  h=$(shasum 2>/dev/null) || h=$(cksum | tr ' ' '-')
+  printf '%s' "${h%% *}"
+}
+
+version_of() {
+  # "-" means that nothing has this name, in any letter case the volume folds.
+  if [ ! -e "$1" ] && [ ! -L "$1" ]; then printf -- '-'; return 0; fi
+  [ -f "$1" ] && [ -r "$1" ] || { printf '?'; return 0; }
+  hash_stdin <"$1"
+}
+
+digest_of() { cat "$1" 2>/dev/null | redact | hash_stdin; }
+
+# --------------------------------------------------------------------------
 # fingerprint + delta
 #   id = on-disk slug (stable). MEMORY.md is EXCLUDED so the worker's own
 #   index write never re-triggers a dream. Duplicate slugs are impossible
 #   (filename is unique), so no silent collision.
 # --------------------------------------------------------------------------
 
-fingerprint() {
-  # fingerprint MEMDIR -> lines "id<TAB>hash" sorted by id.
-  local dir="$1" f id h
-  [ -d "$dir" ] || return 0
+entry_files() {
+  # entry_files MEMDIR -> one path per entry. Skips the index, whatever letter
+  # case a case-insensitive volume gives it, and names no line format can hold.
+  local dir="$1" f
   for f in "$dir"/*.md; do
     [ -e "$f" ] || continue
-    case "$(basename "$f")" in MEMORY.md) continue ;; esac
-    id=$(entry_id_of "$f")
-    h=$(redact <"$f" 2>/dev/null | shasum 2>/dev/null | awk '{print $1}')
-    [ -n "$h" ] || h=$(redact <"$f" 2>/dev/null | cksum | awk '{print $1"-"$2}')
-    printf '%s\t%s\n' "$id" "$h"
+    [ "$f" -ef "$dir/MEMORY.md" ] && continue
+    case "${f##*/}" in MEMORY.md|*[$'\t\r\n']*) continue ;; esac
+    printf '%s\n' "$f"
+  done
+}
+
+entry_ids() { entry_files "$1" | while IFS= read -r f; do entry_id_of "$f"; done | sort; }
+
+fingerprint() {
+  # fingerprint MEMDIR -> lines "id<TAB>digest" sorted by id.
+  entry_files "$1" | while IFS= read -r f; do
+    printf '%s\t%s\n' "$(entry_id_of "$f")" "$(digest_of "$f")"
   done | sort
 }
 
@@ -439,41 +469,76 @@ body_guard_ok() {
 }
 
 # --------------------------------------------------------------------------
-# per-run backups + atomic writes
-#   Backups go to a PER-RUN dir (BACKUP_DIR), snapshotted ONCE per file, so a
-#   file touched by multiple ops keeps its true pre-run content.
-# (Finding: single-generation .bak overwritten on multi-touch.)
+# commit_file: the only function that changes a memory entry, MEMORY.md or
+# AGENTS.md. Whatever the caller checked earlier, it checks again right before
+# the change: the lock is still ours, and the destination is still the version
+# the new content was made from. BACKUP_DIR and LOCKDIR are set by the worker.
 # --------------------------------------------------------------------------
 
-# BACKUP_DIR is set by the worker (mktemp -d) before any mutation.
+lock_owned() {
+  # rc 0 while this run holds the lock; also restarts its stale timer. A worker
+  # whose lease was reclaimed can never pass this again: lease names are unique.
+  [ -n "${LOCKDIR:-}" ] && [ -d "$LOCKDIR" ] && touch -c "$LOCKDIR" 2>/dev/null
+}
+
+resolve_inside() {
+  # Follow a symlink DEST to the file it names, but never out of DEST's directory.
+  local p="$1" link n=0 root real
+  root=$(cd "${1%/*}" 2>/dev/null && pwd -P) || return 1
+  while [ -L "$p" ]; do
+    n=$((n + 1)); [ "$n" -le 20 ] || return 1
+    link=$(readlink "$p") || return 1
+    case "$link" in /*) p="$link" ;; *) p="${p%/*}/$link" ;; esac
+  done
+  real=$(cd "${p%/*}" 2>/dev/null && pwd -P) || return 1
+  case "$real/" in "$root"/*) printf '%s/%s' "$real" "${p##*/}" ;; *) return 1 ;; esac
+}
+
 backup_once() {
-  # backup_once FILE -- snapshot pre-run content exactly once.
+  # Snapshot pre-run content once per file, so several ops keep the true original.
   local f="$1" b
-  [ -n "$BACKUP_DIR" ] || return 0
-  [ -e "$f" ] || return 0
+  [ -n "${BACKUP_DIR:-}" ] && [ -f "$f" ] || return 0
   b="${BACKUP_DIR}/$(printf '%s' "$f" | sed 's#/#_#g').bak"
-  [ -e "$b" ] && return 0
-  cp -f "$f" "$b" 2>/dev/null || true
+  [ -e "$b" ] || cp "$f" "$b" 2>/dev/null || true
 }
 
-atomic_write() {
-  # atomic_write DEST <stdin>  -- snapshot then temp+mv.
-  local dest="$1" dir tmp
-  dir=$(dirname "$dest")
-  mkdir -p "$dir" 2>/dev/null || true
+COMMIT_TMP=""
+commit_file() {
+  # commit_file DEST EXPECTED [SRC]
+  #   EXPECTED  version_of DEST that this change is based on; "-" = must not exist.
+  #   SRC       file with the new content; without it DEST is removed.
+  # rc 1 = refused or failed, DEST untouched.
+  local dest="$1" expected="$2" src="${3:-}" rc=1
+  if [ -n "$src" ]; then
+    dest=$(resolve_inside "$dest") || { log "commit: $1 leads outside its directory -> refused"; return 1; }
+    COMMIT_TMP=$(mktemp "${dest%/*}/.dwtmp.XXXXXX" 2>/dev/null) || return 1
+    # Keep the mode of an existing file.
+    [ ! -f "$dest" ] || cp -p "$dest" "$COMMIT_TMP" 2>/dev/null
+    cat "$src" >"$COMMIT_TMP" 2>/dev/null || { commit_discard; return 1; }
+  fi
   backup_once "$dest"
-  tmp=$(mktemp "${dir}/.dwtmp.XXXXXX" 2>/dev/null) || return 1
-  cat >"$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
-  mv -f "$tmp" "$dest" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
-  return 0
+  if [ "$(version_of "$dest")" != "$expected" ]; then
+    log "commit: $dest is not the version this change was made from -> refused"
+  elif ! lock_owned; then
+    log "commit: lock lost -> refused ($dest)"
+  elif [ -z "$src" ]; then
+    rm -f "$dest" 2>/dev/null && rc=0
+  elif [ "$expected" = "-" ]; then
+    # link(2) fails if the name was taken meanwhile. mv -n is for volumes without links.
+    if ln "$COMMIT_TMP" "$dest" 2>/dev/null; then rc=0
+    elif [ "$(version_of "$dest")" = "-" ]; then
+      mv -n "$COMMIT_TMP" "$dest" 2>/dev/null && [ ! -e "$COMMIT_TMP" ] && rc=0
+    fi
+  else
+    mv -f "$COMMIT_TMP" "$dest" 2>/dev/null && rc=0
+  fi
+  commit_discard
+  return "$rc"
 }
 
-atomic_rm() {
-  # atomic_rm FILE -- snapshot then remove.
-  local f="$1"
-  [ -e "$f" ] || return 0
-  backup_once "$f"
-  rm -f "$f" 2>/dev/null || true
+commit_discard() {
+  [ -z "$COMMIT_TMP" ] || rm -f "$COMMIT_TMP" 2>/dev/null
+  COMMIT_TMP=""
 }
 
 # --------------------------------------------------------------------------
@@ -482,35 +547,42 @@ atomic_rm() {
 
 managed_block_upsert() {
   # managed_block_upsert FILE START END <stdin=block-content>
-  # If file lacks the markers, append a fresh block. Atomic.
-  local file="$1" start="$2" end="$3" content dir tmp
+  # If file lacks the markers, append a fresh block. An edit made meanwhile is
+  # kept: the block is rebuilt on top of it.
+  local file="$1" start="$2" end="$3" content work expected try rc=1
+  # Never replace a link that leads elsewhere, for example into a dotfiles store.
+  if [ -L "$file" ] && ! resolve_inside "$file" >/dev/null; then log "block: $file links outside its directory -> skip"; return 0; fi
   content=$(cat) || return 1
   case "$content" in *"$start"*|*"$end"*) return 1 ;; esac
-  dir=$(dirname "$file")
-  mkdir -p "$dir" 2>/dev/null || return 1
-  tmp=$(mktemp "${dir}/.dwblk.XXXXXX" 2>/dev/null) || return 1
-  printf '%s\n' "$content" >"$tmp.body" || { rm -f "$tmp" "$tmp.body"; return 1; }
-  local source=/dev/null
-  [ ! -e "$file" ] || source="$file"
-  if ! awk -v s="$start" -v e="$end" -v cf="$tmp.body" '
-    function body( line,rc) {
-      while ((rc=getline line < cf)>0) print line
-      if (rc<0) exit 1
-      close(cf)
-    }
-    index($0,s) { if ($0!=s || state!=0) exit 1; print; body(); state=1; next }
-    index($0,e) { if ($0!=e || state!=1) exit 1; print; state=2; next }
-    state!=1 { print }
-    END {
-      if (state==1) exit 1
-      if (!state) { print ""; print s; body(); print e }
-    }
-  ' "$source" >"$tmp"; then
-    rm -f "$tmp" "$tmp.body"
-    return 1
-  fi
-  rm -f "$tmp.body"
-  backup_once "$file"
-  mv -f "$tmp" "$file" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
-  return 0
+  work=$(mktemp -d "${TMPDIR:-/tmp}/agentops-block.XXXXXX" 2>/dev/null) || return 1
+  printf '%s\n' "$content" >"$work/body"
+  for try in 1 2 3; do
+    : >"$work/old"
+    if [ -e "$file" ]; then
+      cat "$file" >"$work/old" 2>/dev/null || break
+      expected=$(version_of "$work/old")
+    else
+      expected=$(version_of "$file")
+      [ "$expected" = "-" ] || expected=$(version_of "$(resolve_inside "$file")")
+    fi
+    awk -v s="$start" -v e="$end" -v cf="$work/body" '
+      function body( line,rc) {
+        while ((rc=getline line < cf)>0) print line
+        if (rc<0) exit 1
+        close(cf)
+      }
+      index($0,s) { if ($0!=s || state!=0) exit 1; print; body(); state=1; next }
+      index($0,e) { if ($0!=e || state!=1) exit 1; print; state=2; next }
+      state!=1 { print }
+      END {
+        if (state==1) exit 1
+        if (!state) { print ""; print s; body(); print e }
+      }
+    ' "$work/old" >"$work/new" || break
+    if [ "$expected" != "-" ] && cmp -s "$work/old" "$work/new"; then rc=0; break; fi
+    commit_file "$file" "$expected" "$work/new" && { rc=0; break; }
+    lock_owned || break
+  done
+  rm -rf "${work:?}"
+  return "$rc"
 }

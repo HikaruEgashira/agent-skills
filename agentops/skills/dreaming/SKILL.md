@@ -52,7 +52,9 @@ Stop hook で **モデルを呼ぶ前に bash だけで** 発火可否を判定�
    `shasum` (取得できなければ `cksum`) をタブで区切り、ソートして **fingerprint** を作る。
 2. 前回の `fingerprint` ファイルと比較し **delta** を算出。
 3. delta には新規またはハッシュが変化した ID を含める。送信上限で省いた分は次回に残す。
-4. 削除だけならモデルを呼ばず、索引と有効なミラーを更新する。変更がなければ終了する。
+4. 索引に載せた ID (`listed`) が消えた場合と、前回の索引・ミラーの更新が終わらなかった場合
+   (`unlisted` が残る) は、モデルを呼ばずに索引とミラーを更新する。モデル未送信の entry の削除も含む。
+   変更がなければ終了する。
 5. delta が非空 → その entry 群を **FOCUS** として worker を detach。worker は lock 下で
    対象 ID がまだ存在するか再確認する。
 
@@ -86,7 +88,8 @@ fingerprint を進めないので同じ delta が次回も再提案される)。
 - `relink`, 同じ ID の `update`, `flag` は confidence >= 0.50 で適用
 - `update` で元を残す split は confidence >= threshold で適用
 - `delete`, `merge`, 元を削除する rename は confidence >= max(threshold, 0.85) が必要。
-  しきい値未満、FOCUS 対象なし、破壊的操作の上限到達時は **flag に降格**
+  しきい値未満または破壊的操作の上限到達時は **flag に降格**。FOCUS 対象がない場合、
+  `merge` と rename は flag に降格し、`delete` は何もしない
 - 矛盾解消: FOCUS (新しく再主張された) entry を優先 → より具体的/根拠のある表現 →
   決め手が無ければ **両方 flag** (delete/merge しない)
 
@@ -99,17 +102,35 @@ fingerprint を進めないので同じ delta が次回も再提案される)。
 - 提案本文が 空 / 空白のみ / リテラル "null" / 元本文の半分未満 (元が 200 bytes 以上のとき)
   なら op を **skip し、元ファイルは byte 単位で不変** (ログにのみ記録)
 - `merge` は損失側 entry を削除するため、統合済み本文 (string の `new_body`) が無ければ skip
-- `atomic_write` は既存ファイルのバックアップを試み、一時ファイルを書いてから rename する
+
+## 書き込みの条件
+
+entry・MEMORY.md・AGENTS.md の変更は、すべて `dream-lib.sh` の `commit_file` を通ります。
+変更の直前に次を確かめ、合わなければその変更だけを見送ります。
+
+- ロックがまだ自分のもの。確認のたびに失効までの時間を延ばす。回収された worker は以後何も書けない
+- 変更先が、内容の元にした版のまま。新しい名前なら、大文字小文字を区別しない volume も含めて未使用
+- シンボリックリンクは同じディレクトリ以下を指すときだけ、リンクを残して実体を更新する
+
+モデルに送っていない entry と、送った後に編集された entry は上書き・削除しません (下のリンクの書き換えを除く)。
+`fingerprint` には処理した版を記録するため、送信後の編集は次回の対象になります。確認と rename の間のごく短い時間に
+入った編集は防げません (`.bak` に残るのは確認前の内容)。
+
+リンクは、その実行で統合・rename・削除した entry を指すものだけを書き換えます。存在しない entry への
+`[[name]]` は、これから書く予定の印かもしれないので残します。
 
 ## テスト
 
 ```sh
 bash agentops/scripts/tests/dream-worker-test.sh
+bash agentops/scripts/tests/dream-state-test.sh
+bash agentops/scripts/tests/dream-commit-test.sh
 ```
 
 fake claude バイナリで worker を直接駆動し、「モデル出力が null / 空 / 空白 / 非JSON /
 大幅短縮のとき対象 entry が byte 単位で不変」という回帰を固定します (jq + coreutils のみ、
-ネットワーク・実モデル不要)。
+ネットワーク・実モデル不要)。`dream-commit-test.sh` は、実行中の編集・ロックの回収・強制終了・
+大文字小文字だけが違う名前を一時ディレクトリで再現します。
 
 ## 脅威モデル要約
 
@@ -127,7 +148,7 @@ transcript を取り込まないため、典型的な間接プロンプトイン
 - **injection-safe shell**: 全展開を quote、`eval` 不使用、cwd/session_id/transcript_path/
   ファイル内容をコマンド文字列に補間しない (内容は file/heredoc 経由)。
 - **fail-safe**: 全コードパスが `exit 0`。エラーは `~/.claude/agentops/dream.log` のみ。
-- **concurrency / rate**: メモリディレクトリ毎の mkdir ロック (900s で stale 失効) +
+- **concurrency / rate**: メモリディレクトリ毎の mkdir ロック (900s 更新がなければ失効) +
   min-interval + max/day。
 
 ## Codex への mirror と制約

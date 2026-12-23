@@ -2,7 +2,7 @@
 # Run with bash. All state, entries and model responses live in a temporary HOME.
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
-box=$(mktemp -d)
+box=$(mktemp -d "${TMPDIR:-/tmp}/dream-state-test.XXXXXX")
 trap 'rm -rf "$box"' EXIT
 export HOME="$box" TMPDIR="$box" CLAUDE_PLUGIN_ROOT="$root" BACKUP_DIR=""
 . "$root/scripts/dream-lib.sh"
@@ -85,9 +85,11 @@ for f in "$mem/MEMORY.md" "$box/AGENTS.md"; do
 done
 echo 'PASS: deletion through the last entry refreshes both blocks without the model'
 
+LOCKDIR=$(lock_acquire "$mem")
 for markers in 'end start' 'start start end' 'start' 'end' 'start end end'; do
   printf '%s\n' outside $markers footer >"$box/markers"
+  cp "$box/markers" "$box/markers.before"
   if managed_block_upsert "$box/markers" start end <<<body; then exit 1; fi
-  diff -u <(printf '%s\n' outside $markers footer) "$box/markers"
+  cmp "$box/markers.before" "$box/markers"
 done
 echo 'PASS: broken marker pairs leave unmanaged content intact'
