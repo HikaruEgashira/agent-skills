@@ -50,7 +50,7 @@ gh-verify = 薄い GitHub shell、engine を consume するだけ。
 <input>gh-verify / parsentry</input>
 <output>
 gh-verify: `gh` 拡張として寄生 → gh ユーザーは新ツール習得不要。`action.yml` で GitHub Actions にも寄生。
-parsentry: `| claude -p` でエージェント CLI に寄生、`npx skills add` で skill エコシステムに寄生。
+parsentry: `parsentry scan --harness owner/repo` で既存のエージェント CLI に寄生、`npx skills add` で skill エコシステムに寄生。
 既存習慣に乗っている → 強い。
 </output>
 </example>

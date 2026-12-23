@@ -67,7 +67,7 @@ TTFV ≈ install + 1 コマンド。**他人の有名 repo(expressjs/express)を
 <input>parsentry</input>
 <output>
 `npx skills add HikaruEgashira/parsentry` → install を消す。
-`parsentry scan owner/repo | claude -p` → 分析エンジンを既存 claude から借りる。証明すべき価値を「良い prompt 生成」に絞れている → 強い。
+`parsentry scan --harness owner/repo` → 手元の Claude Code や Codex で分析を実行できる。新しい API キーの設定を省ける。
 </output>
 </example>
 
