@@ -30,7 +30,7 @@ refiner, not an acquirer.
 
 Each entry is fenced as:
 
-    <<<ENTRY id=<entry-id> focus=true|false type=user|feedback|project|reference flagged=0|1>>>
+    <<<ENTRY id=<entry-id> focus=true|false type=user|feedback|project|reference|unknown flagged=0|1>>>
     name: ...
     description: ...
     --- body ---
@@ -56,7 +56,10 @@ Never merge or delete based on an unseen entry. Prefer `flag` when unsure.
   else the more specific / better-evidenced wording. If neither dominates,
   `flag` BOTH — never delete or merge when unsure.
 - Fix frontmatter to the schema: `name`, `description`, and
-  `metadata.type` ∈ {user, feedback, project, reference}.
+  `metadata.type` ∈ {user, feedback, project, reference}. `project` and `reference` are
+  eligible for publication. Keep private and unknown entries out of public entries.
+  A merge retains any flag and stays private if any target is private. The applier
+  skips merges with an unreadable type. Relinking preserves the original frontmatter.
 - Add `[[entry-id]]` cross-links between related entries.
 - Prune or flag stale / low-value / superseded entries.
 

@@ -151,6 +151,7 @@ pass
 start 'a worker whose lock was reclaimed changes nothing more'
 entry a; entry b
 printf 'a\tearlier\n' >"$state/fingerprint"
+listing_version "$mem" >"$state/listed"
 before_mv_to "$mem/a.md" <<'HOOK'
 . "$CLAUDE_PLUGIN_ROOT/scripts/dream-lib.sh"
 state=$(state_dir_for "$HOME/memory")

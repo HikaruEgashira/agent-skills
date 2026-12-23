@@ -114,15 +114,15 @@ rm -f "$MEMDIR"/.dwtmp.??????
 
 # rebuild MEMORY.md managed index block (desc redacted; slug-safe tokens).
 memory_index_sync() {
-  local body f id name desc typ
+  local body f id desc typ
   body=$(mktemp "${WORK}/midx.XXXXXX") || return 1
   {
     printf '# Memory Index\n\n'
     while IFS= read -r f; do
       id=$(entry_id_of "$f")
-      name=$(entry_name_of "$f" | redact_write)
       desc=$(fm_field "$f" description | redact_write | tr '\r\n' '  ')
       typ=$(fm_type "$f")
+      case "$typ" in ''|'?') typ=unknown ;; esac
       printf -- '- [[%s]] (%s) — %s\n' "$id" "$typ" "$desc"
     done < <(entry_files "$MEMDIR")
   } >"$body"
@@ -131,7 +131,7 @@ memory_index_sync() {
 }
 
 # mirror durable, unflagged project|reference entries to AGENTS.md.
-# Fail-closed: skip any entry whose mirrored content trips secret_present.
+# Fail-closed: skip any entry whose type is unknown or whose content trips secret_present.
 mirror_agents() {
   [ "$MIRROR" = "1" ] || return 0
   local cwd_root agents body f id name desc typ flagged blob
@@ -156,6 +156,7 @@ mirror_agents() {
   {
     printf '# Project memory (managed by agentops dreaming — do not edit between markers)\n\n'
     while IFS= read -r f; do
+      entry_readable "$f" || continue
       typ=$(fm_type "$f")
       case "$typ" in project|reference) : ;; *) continue ;; esac
       flagged=$(fm_flagged "$f"); [ "$flagged" = "1" ] && continue
@@ -178,14 +179,15 @@ mirror_agents() {
 
 refresh_lists() {
   : >"$STATE_DIR/unlisted"
-  entry_ids "$MEMDIR" >"$WORK/listed"
+  # Taken before the entries are read: an edit made meanwhile then counts as a change.
+  listing_version "$MEMDIR" >"$WORK/listed"
   memory_index_sync || { log "index sync failed"; return 1; }
   mirror_agents || { log "mirror sync failed"; return 1; }
   save_state listed <"$WORK/listed" && rm -f "$STATE_DIR/unlisted"
 }
 
-# A deleted entry leaves the index and mirror now: the model call below can fail
-# or have nothing to send. Entries that still wait for the model stay pending,
+# A deleted or changed entry reaches the index and mirror now: the model call below
+# can fail or have nothing to send. Entries that still wait for the model stay pending,
 # because only save_fingerprint records them as processed.
 REFRESHED=0
 if [ "$PROMOTE" != "audit" ] && lists_stale "$STATE_DIR" "$MEMDIR"; then
@@ -262,12 +264,9 @@ if [ -n "$keys" ]; then
   while IFS= read -r f; do
     cid=$(entry_id_of "$f")
     grep -qxF -- "$cid" "$FOCUS_F" && continue
-    hay=$(tr 'A-Z' 'a-z' <"$f")
-    for k in $keys; do
-      if printf '%s' "$hay" | grep -qF "$k"; then
-        add_selected "$cid"; added=$((added+1)); break
-      fi
-    done
+    if LC_ALL=C grep -qiF -- "$keys" "$f" && entry_readable "$f"; then
+      add_selected "$cid"; added=$((added+1))
+    fi
     [ "$added" -ge "$DUP_CAP" ] && break
   done < <(entry_files "$MEMDIR")
 fi
@@ -296,6 +295,7 @@ emit_entry() {
   name=$(entry_name_of "$f")
   desc=$(fm_field "$f" description)
   typ=$(fm_type "$f")
+  case "$typ" in ''|'?') typ=unknown ;; esac
   flagged=$(fm_flagged "$f")
   {
     printf '<<<ENTRY id=%s focus=%s type=%s flagged=%s>>>\n' "$id" "$focus" "$typ" "$flagged"
@@ -497,6 +497,7 @@ store() {
 # masker. An existing SLUG is replaced only if it is still the version the model
 # received or this run wrote; any other SLUG must be unused. With KEEP, the
 # entry is refused unless it still contains the whole body of that file.
+# Without a TYPE none is written; an unreadable one is refused, not replaced.
 write_entry() {
   local name="$1" desc="$2" typ="$3" flagged="$4" slug="$5" keep="${6:-}"
   local bf known
@@ -511,13 +512,12 @@ write_entry() {
   # redact secrets out of name/desc too (conservative).
   name=$(printf '%s' "$name" | redact_write)
   desc=$(printf '%s' "$desc" | redact_write)
-  # YAML-quote (escape embedded double-quotes).
+  # YAML-quote. scalar in dream-lib.sh reads the same escapes back.
   local nq dq
-  nq=$(printf '%s' "$name" | sed 's/"/\\"/g')
-  dq=$(printf '%s' "$desc" | sed 's/"/\\"/g')
+  nq=$(printf '%s' "$name" | LC_ALL=C sed 's/[\\"]/\\&/g')
+  dq=$(printf '%s' "$desc" | LC_ALL=C sed 's/[\\"]/\\&/g')
 
-  # validate type against schema; default reference.
-  case "$typ" in user|feedback|project|reference) : ;; *) typ="reference" ;; esac
+  case "$typ" in ''|user|feedback|project|reference) : ;; *) log "write_entry: type of $slug is unknown -> refused"; return 1 ;; esac
   case "$flagged" in true) flagged="true" ;; *) flagged="false" ;; esac
 
   bf=$(mktemp "${WORK}/body.XXXXXX") || return 1
@@ -536,7 +536,7 @@ write_entry() {
     printf 'name: "%s"\n' "$nq"
     printf 'description: "%s"\n' "$dq"
     printf 'metadata:\n'
-    printf '  type: %s\n' "$typ"
+    [ -z "$typ" ] || printf '  type: %s\n' "$typ"
     printf '  flagged: %s\n' "$flagged"
     printf -- '---\n'
     redact_write <"$bf"
@@ -550,6 +550,23 @@ write_entry() {
   local rc=$?
   rm -f "$bf" "$bf.entry" "$bf.keep" 2>/dev/null
   return $rc
+}
+
+# append_text SLUG FILE [flag] <stdin=text> -- add text after the body of FILE. The
+# frontmatter stays as it is, except that "flag" sets metadata.flagged.
+append_text() {
+  local slug="$1" f="$2" flag="${3:-}" known new rc=1
+  known=$(map_get "$VERS_F" "$slug")
+  [ -n "$known" ] && entry_readable "$f" || return 1
+  new=$(mktemp "${WORK}/add.XXXXXX") || return 1
+  { fm_front "$f" "$flag"; { body_of "$f"; cat; } | redact_write; } >"$new"
+  if ! keeps_body "$new" "$f" "$new.keep"; then
+    log "append_text: $slug would lose text of the original body -> refused"
+  else
+    store "$slug" "$known" "$new" && rc=0
+  fi
+  rm -f "$new" "$new.keep" 2>/dev/null
+  return "$rc"
 }
 
 # replace_links OLD [NEW] : replace the literal token [[OLD]] with [[NEW]], or drop
@@ -569,9 +586,11 @@ replace_links() {
     id=$(entry_id_of "$f")
     repl=""
     if [ -n "$new" ] && [ "$id" != "$new" ]; then repl="[[${new}]]"; fi
-    awk -v needle="$needle" -v repl="$repl" '
+    LC_ALL=C awk -v needle="$needle" -v repl="$repl" '{ raw=$0 }'"$FM_AWK"'
+      NR==1 && fence($0) { front=1; print raw; next }
+      front { if (fence($0)) front=0; print raw; next }
       {
-        line=$0; out=""
+        line=raw; out=""
         nl=length(needle)
         while( (p=index(line,needle)) > 0 ){
           out = out substr(line,1,p-1) repl
@@ -590,13 +609,14 @@ replace_links() {
 
 set_flag_on() {
   # set_flag_on SLUG REASON -- flip metadata.flagged to true in place, append note.
-  local slug="$1" reason="$2" f name desc typ bf
+  local slug="$1" note f
+  note=$(printf '\n> [agentops:dreaming flag] %s' "$2")
   f=$(file_for_id "$slug"); [ -n "$f" ] || return 0
-  name=$(entry_name_of "$f"); desc=$(fm_field "$f" description); typ=$(fm_type "$f")
-  bf=$(mktemp "${WORK}/fb.XXXXXX") || return 0
-  { body_of "$f"; printf '\n> [agentops:dreaming flag] %s\n' "$reason"; } >"$bf"
-  write_entry "$name" "$desc" "$typ" "true" "$slug" "$f" <"$bf"
-  rm -f "$bf" 2>/dev/null
+  if [ -n "$(fm_front "$f")" ]; then
+    printf '%s\n' "$note" | append_text "$slug" "$f" flag
+  else
+    { body_of "$f"; printf '%s\n' "$note"; } | write_entry "$slug" "" "" true "$slug" "$f"
+  fi
 }
 
 need_lock
@@ -659,11 +679,8 @@ while [ "$i" -lt "$OPCOUNT" ]; do
       f=$(file_for_id "$t"); [ -n "$f" ] || continue
       links=$(printf '%s' "$OP" | jq -r '.links[]? // empty')
       [ -n "$links" ] || { log "op[$((i-1))] relink no links -> skip"; continue; }
-      name=$(entry_name_of "$f"); desc=$(fm_field "$f" description); typ=$(fm_type "$f"); fl=$(fm_flagged "$f")
-      [ "$fl" = "1" ] && fl=true || fl=false
       bf=$(mktemp "${WORK}/rb.XXXXXX") || continue
-      body_of "$f" >"$bf"
-      printf '\nRelated:\n' >>"$bf"
+      printf '\nRelated:\n' >"$bf"
       while IFS= read -r lk; do
         [ -n "$lk" ] || continue
         # only keep links to existing, safe-slug entries; drop self/dangling.
@@ -674,7 +691,7 @@ while [ "$i" -lt "$OPCOUNT" ]; do
       done <<EOF
 $links
 EOF
-      write_entry "$name" "$desc" "$typ" "$fl" "$t" "$f" <"$bf" && log "op[$((i-1))] relink $t ($cc)"
+      append_text "$t" "$f" <"$bf" && log "op[$((i-1))] relink $t ($cc)"
       rm -f "$bf" 2>/dev/null
       ;;
 
@@ -720,7 +737,7 @@ EOF
       # resolve final fields (validated; never from injected text).
       name="$nfn"; [ -n "$name" ] || name=$(entry_name_of "$f")
       desc="$nfd"; [ -n "$desc" ] || desc=$(fm_field "$f" description)
-      typ="$nft";  [ -n "$typ" ]  || typ=$(fm_type "$f")
+      typ=$(settled_type "$(fm_type "$f")" "$nft")
       fl=$(fm_flagged "$f"); [ "$fl" = "1" ] && fl=true || fl=false
 
       # no-op guard: nothing to change (no body, no frontmatter, no rename)
@@ -813,7 +830,17 @@ EOF
       nft=$(printf '%s' "$OP" | jq -r '.new_frontmatter.type // empty')
       name="$nfn"; [ -n "$name" ] || { [ -n "$sf" ] && name=$(entry_name_of "$sf") || name="$survivor"; }
       desc="$nfd"; [ -n "$desc" ] || { [ -n "$sf" ] && desc=$(fm_field "$sf" description); }
-      typ="$nft";  [ -n "$typ" ]  || { [ -n "$sf" ] && typ=$(fm_type "$sf") || typ="reference"; }
+      # The merged text holds that of every target, so it is public only if they all are.
+      typ=$(fm_type "$sf")
+      fl=false
+      while IFS= read -r t; do
+        target=$(file_for_id "$t")
+        [ "$(fm_flagged "$target")" != 1 ] || fl=true
+        tt=$(fm_type "$target")
+        case "$typ:$tt" in *:'?') typ='?' ;; project:|project:user|project:feedback|reference:|reference:user|reference:feedback) typ="$tt" ;; esac
+      done <"$TGT_F"
+      if [ "$typ" = '?' ]; then log "op[$((i-1))] merge target of unknown type -> skip, targets untouched"; continue; fi
+      typ=$(settled_type "$typ" "$nft")
 
       # a merge with no real losers is a no-op: skip without rewriting.
       LOSERS_F="${WORK}/losers.txt"
@@ -841,7 +868,7 @@ EOF
         continue
       fi
 
-      if write_entry "$name" "$desc" "$typ" "false" "$survivor" <"$bf"; then
+      if write_entry "$name" "$desc" "$typ" "$fl" "$survivor" <"$bf"; then
         # remove each loser, redirect its links to survivor.
         while IFS= read -r t; do
           [ -n "$t" ] || continue

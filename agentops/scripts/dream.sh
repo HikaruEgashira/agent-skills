@@ -11,7 +11,7 @@
 #   1. kill switch / loop guard / prereqs.
 #   2. resolve memory dir; require it to exist.
 #   3. rate gate.
-#   4. fingerprint delta (deletions only -> refresh the index and mirror without a model).
+#   4. fingerprint delta; a changed listing -> refresh the index and mirror, also without a model.
 #   5. acquire lock, detach worker (nohup+disown, no setsid), exit 0.
 #
 # The dispatcher NEVER calls the model. It passes ONLY paths/ids to the worker

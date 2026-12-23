@@ -78,7 +78,7 @@ other
 printf -- '---\r\nname: win\r\ndescription: about\r\nmetadata:\r\n  type: feedback\r\n---\r\nfact one\r\nfact two\r\n' >"$mem/win.md"
 run "$(flag win),$(relink win other)" win
 [ "$(grep -c $'^fact .*\r$' "$mem/win.md")" = 2 ]
-grep -qxF 'description: "about"' "$mem/win.md"; grep -qxF '  type: feedback' "$mem/win.md"; grep -qxF '  flagged: true' "$mem/win.md"
+for line in 'description: about' '  type: feedback' '  flagged: true'; do grep -qxF -- "$line"$'\r' "$mem/win.md"; done
 [ "$(grep -c '^name:' "$mem/win.md")" = 1 ]
 pass
 
