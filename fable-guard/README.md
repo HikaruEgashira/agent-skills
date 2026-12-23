@@ -1,6 +1,6 @@
 # fable-guard
 
-Auto-recover from **Fable 5 no-fallback refusals**.
+Auto-recover from **Fable 5 refusal events with or without fallback**.
 
 Claude Fable 5 runs safety classifiers (cybersecurity / biology). When a request
 is flagged, Claude Code normally falls back to Opus. If you set

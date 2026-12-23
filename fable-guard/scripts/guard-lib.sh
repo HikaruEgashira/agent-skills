@@ -71,8 +71,8 @@ herdr_pane_for_session() {
 
 # --- transcript inspection -------------------------------------------------
 # True (exit 0) when the LAST typed user turn was answered with a
-# no-fallback refusal, i.e. the most recent `model_refusal_no_fallback` system
-# entry appears after the most recent `promptSource == "typed"` user entry.
+# refusal event (model_refusal_no_fallback or model_refusal_fallback)
+# after the most recent typed prompt.
 # Reading only the tail keeps this cheap even on long transcripts.
 transcript_refused() {
   tp="$1"

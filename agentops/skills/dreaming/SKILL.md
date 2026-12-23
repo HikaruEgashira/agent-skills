@@ -156,11 +156,9 @@ source of truth です。
 ## 手動実行
 
 `/dream` コマンドで trigger gate を **バイパス**して即時に精緻化パスを 1 回走らせます
-(refinement-only は不変)。ロールアウト確認には:
-
-```sh
-AGENTOPS_DREAM_PROMOTE=audit /dream
-```
+(refinement-only は不変)。ロールアウトの確認には、Claude Code で agentops の
+スラッシュコマンド `/agentops:dream audit` を入力します。`audit` は提案を staging に出力し、
+実メモリを変更しません。
 
 ログ: `~/.claude/agentops/dream.log` / 状態: `~/.claude/agentops/state/<key>/` /
 audit 出力: `~/.claude/agentops/staging/<key>/`。
