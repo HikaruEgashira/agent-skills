@@ -86,13 +86,14 @@ printf -- '---\nname: open\nfact without a closing fence [[other]]\n' >"$mem/ope
 printf -- '---\nA rule, then prose [[other]]\n---\nmore\n' >"$mem/rule.md"
 printf -- '---\nname: folded\ndescription: >-\n  long text\n---\nbody\n' >"$mem/folded.md"
 printf 'nul \000 byte\n' >"$mem/nul.md"
-for id in open rule folded nul; do cksum <"$mem/$id.md"; done >"$HOME/before"
-run "$(flag open),$(relink rule other),$(describe folded),$(delete nul)" open rule folded nul
+printf -- '---\n# Heading between rules\n---\nmore\n' >"$mem/heading.md"
+for id in open rule folded nul heading; do cksum <"$mem/$id.md"; done >"$HOME/before"
+run "$(flag open),$(relink rule other),$(describe folded),$(delete nul),$(flag heading)" open rule folded nul heading
 [ ! -e "$HOME/sent" ]; [ ! -e "$state/rate" ]
-run "$(flag open),$(flag rule),$(flag folded),$(delete nul),$(rename other renamed)" open rule folded nul other
+run "$(flag open),$(flag rule),$(flag folded),$(delete nul),$(flag heading),$(rename other renamed)" open rule folded nul heading other
 [ -e "$mem/renamed.md" ]
-for id in open rule folded nul; do cksum <"$mem/$id.md"; done | cmp - "$HOME/before"
-for id in open rule folded nul; do ! processed "$id" || exit 1; ! grep -q "ENTRY id=$id " "$HOME/sent" || exit 1; done
+for id in open rule folded nul heading; do cksum <"$mem/$id.md"; done | cmp - "$HOME/before"
+for id in open rule folded nul heading; do ! processed "$id" || exit 1; ! grep -q "ENTRY id=$id " "$HOME/sent" || exit 1; done
 processed renamed
 pass
 

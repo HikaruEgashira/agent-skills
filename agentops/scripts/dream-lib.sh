@@ -258,7 +258,7 @@ entry_readable() {
     NR==1 { if (!fence($0)) exit; f=1; next }
     fence($0) { f=0; exit }
     { sub(/[ \t\r]+$/,"") }
-    $0=="" || /^#/ { next }
+    $0=="" || (/^#/ && key!="") { next }
     /^[A-Za-z0-9_-]+[ \t]*:/ { key=$0; sub(/[ \t]*:.*/,"",key); next }
     key=="" || key=="name" || key=="description" || !/^[ \t-]/ { exit }
     END { exit f }
