@@ -41,7 +41,7 @@ PMF readiness ≈ TTFV を超えて到達する確率
                 × 価値が自分ごとになる鋭さ
 ```
 
-積なので、どれか1つが 0 に近いと他が満点でも採用は起きない。`pmf-audit` が3次元を独立に採点し、最弱の次元を最優先で潰す。doctrine は3つの実 OSS から抽出した: gh-verify(resolve_repo の推測 ladder、`--audit` rollout、`--exclude` suppression)、libverify(`Indeterminate` verdict、engine としての深さ)、parsentry(`| claude -p` で価値を借りる、`npx skills add` で install を消す)。
+積なので、どれか1つが 0 に近いと他が満点でも採用は起きない。`pmf-audit` が3次元を独立に採点し、最弱の次元を最優先で潰す。doctrine は3つの実 OSS から抽出した: gh-verify(resolve_repo の推測 ladder、`--audit` rollout、`--exclude` suppression)、libverify(`Indeterminate` verdict、engine としての深さ)、parsentry(`parsentry scan --harness` で既存のエージェントを使う、`npx skills add` で install を消す)。
 
 ## 使い方
 
