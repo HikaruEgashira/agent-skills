@@ -33,7 +33,7 @@ MEMORY.md インデックスのみ**で、出力は **構造化された編集�
 |-------|------|------|
 | 1 | Light sleep | working set 構築 (delta + 1-hop リンク近傍 + 重複候補 + MEMORY.md)。純 bash、モデル無し |
 | 2 | REM sleep | least-privilege な `claude -p` を 1 回。モデルは JSON 編集オペのみ出力 |
-| 3 | Deep sleep | jq 検証 → evidence threshold ゲート → .bak の作成を試行 → atomic に適用 → MEMORY.md / AGENTS.md 整合 |
+| 3 | Deep sleep | jq 検証 → evidence threshold ゲート → 元の本文が残ることを確認 → atomic に適用 → MEMORY.md / AGENTS.md 整合 |
 
 - **Auto-Dreamer** (arXiv 2605.20616): オフライン consolidation とオンライン acquisition の
   分離。本機能は consolidation 側のみを実装し、trigger gate がその分離を体現する。
@@ -73,7 +73,7 @@ MEMORY.md は fingerprint から **除外**。worker 自身が毎回書き換え
 | `AGENTOPS_DREAM_PROMOTE` | `apply` | `apply`=実適用 / `audit`=staging に提案のみ書き出し |
 | `AGENTOPS_DREAM_TIMEOUT` | `120` | モデル呼び出しのタイムアウト (秒) |
 | `AGENTOPS_DREAM_MAX_BYTES` | `60000` | working set ペイロード上限 (バイト) |
-| `AGENTOPS_DREAM_MEMORY_DIR` | (cwd 由来) | メモリディレクトリの上書き |
+| `AGENTOPS_DREAM_MEMORY_DIR` | (cwd 由来) | メモリディレクトリの上書き。既定は `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/<cwd>/memory` |
 | `AGENTOPS_DREAM_CLAUDE_BIN` | (自動解決) | REM phase で使う claude バイナリの明示指定 (絶対パス or PATH 上の名前)。既定解決順 `claudex`→`claude`→`~/.claude/local/claude` が未設定ラッパを掴む環境向け。解決不能なら fail-closed |
 | `AGENTOPS_DREAM_MIRROR_AGENTS` | `1` | `0` で AGENTS.md への mirror を無効化 |
 
@@ -114,7 +114,14 @@ entry・MEMORY.md・AGENTS.md の変更は、すべて `dream-lib.sh` の `commi
 
 モデルに送っていない entry と、送った後に編集された entry は上書き・削除しません (下のリンクの書き換えを除く)。
 `fingerprint` には処理した版を記録するため、送信後の編集は次回の対象になります。確認と rename の間のごく短い時間に
-入った編集は防げません (`.bak` に残るのは確認前の内容)。
+入った編集は防げません。
+
+本文の扱い:
+
+- frontmatter のない Markdown は全文が本文。CRLF、BOM、UTF-8 でないバイトを含む entry も扱い、本文の改行は変えない
+- 閉じる `---` がない、`---` の間に項目以外の文がある、`name` か `description` が複数行、NUL を含む、のどれかに当たる
+  entry は変更せず、モデルにも送らず、処理済みにもしない。直せば次回の対象になる
+- `flag`、`relink`、`new_body` のない `update` は、書き込む直前に元の本文がすべて残っていることを確かめ、欠けていれば見送る
 
 リンクは、その実行で統合・rename・削除した entry を指すものだけを書き換えます。存在しない entry への
 `[[name]]` は、これから書く予定の印かもしれないので残します。
@@ -125,6 +132,7 @@ entry・MEMORY.md・AGENTS.md の変更は、すべて `dream-lib.sh` の `commi
 bash agentops/scripts/tests/dream-worker-test.sh
 bash agentops/scripts/tests/dream-state-test.sh
 bash agentops/scripts/tests/dream-commit-test.sh
+bash agentops/scripts/tests/dream-body-test.sh
 ```
 
 fake claude バイナリで worker を直接駆動し、「モデル出力が null / 空 / 空白 / 非JSON /
@@ -143,7 +151,8 @@ transcript を取り込まないため、典型的な間接プロンプトイン
 - **最小権限**: `claude -p --permission-mode plan` で `Bash,WebFetch,WebSearch,Edit,Write,
   NotebookEdit,Task,Read,Glob,Grep` を全て不許可。モデルは JSON を吐くだけで、ファイル/
   ネットワークに触れない。フラグ拒否時は **fail-closed** (緩い権限へフォールバックしない)。
-- **バックアップ**: `backup_once` は既存ファイルの変更前に `.bak` の作成を試みる。保存先の確保やコピーに失敗しても処理は続く。
+- **写しを残さない**: 変更前の写しは作らない (所有者 2026-12-22「バックアップも全て消してね。参照されるリスクがある。」)。
+  書き込みは、全文を照合した一時ファイルの rename で行うため、失敗しても元のファイルが残る。
 - **secret hygiene**: ログ書き込み前に secret を redact。secret を新規導入するオペは reject。
 - **injection-safe shell**: 全展開を quote、`eval` 不使用、cwd/session_id/transcript_path/
   ファイル内容をコマンド文字列に補間しない (内容は file/heredoc 経由)。

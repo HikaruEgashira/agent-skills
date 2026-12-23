@@ -101,7 +101,8 @@ redact() {
 # "the token: bearer of bad news" is not corrupted.
 # (Finding: redact() corrupts non-secret body content.)
 redact_write() {
-  sed -E \
+  # C locale: otherwise sed stops at the first byte that is not valid UTF-8.
+  LC_ALL=C sed -E \
     -e 's#(://[^:/@[:space:]]+):[^@/[:space:]]+@#\1:[REDACTED]@#g' \
     -e 's/AKIA[0-9A-Z]{16}/[REDACTED_AWS_KEY]/g' \
     -e 's/ASIA[0-9A-Z]{16}/[REDACTED_AWS_KEY]/g' \
@@ -188,7 +189,13 @@ memory_dir_from_cwd() {
   ovr=$(cfg_memory_dir)
   if [ -n "$ovr" ]; then printf '%s' "$ovr"; return 0; fi
   [ -n "$cwd" ] || return 1
-  printf '%s/.claude/projects/%s/memory' "$HOME" "$(sanitize_cwd "$cwd")"
+  printf '%s/%s/memory' "$(projects_dir)" "$(sanitize_cwd "$cwd")"
+}
+
+projects_dir() {
+  # Claude Code keeps projects under CLAUDE_CONFIG_DIR when it is set.
+  local dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+  printf '%s/projects' "${dir%/}"
 }
 
 state_key() {
@@ -231,12 +238,40 @@ slugify() {
 }
 
 # --------------------------------------------------------------------------
-# frontmatter parsing (between the first two '---' lines)
+# frontmatter parsing (between a first line '---' and the next '---' line)
+#   Fences may end in blanks or CR, and a BOM may precede the first one.
+#   Without a fence on the first line the whole file is the body.
 # --------------------------------------------------------------------------
 
+FM_AWK='
+  function fence(s) { sub(/[ \t\r]+$/,"",s); return s=="---" }
+  NR==1 { sub(/^\357\273\277/,"") }
+'
+
+entry_readable() {
+  # rc 0 if FILE splits into frontmatter and body without losing text. Anything
+  # else (no closing fence, prose between two rules, a name or description that
+  # spans lines, NUL bytes) must be left alone and stay pending.
+  [ -f "$1" ] && [ -r "$1" ] || return 1
+  LC_ALL=C tr -d '\000' <"$1" | cmp -s - "$1" || return 1
+  LC_ALL=C awk "$FM_AWK"'
+    NR==1 { if (!fence($0)) exit; f=1; next }
+    fence($0) { f=0; exit }
+    { sub(/[ \t\r]+$/,"") }
+    $0=="" || (/^#/ && key!="") { next }
+    /^[A-Za-z0-9_-]+[ \t]*:/ { key=$0; sub(/[ \t]*:.*/,"",key); next }
+    key=="" || key=="name" || key=="description" || !/^[ \t-]/ { exit }
+    END { exit f }
+  ' "$1" 2>/dev/null
+}
+
 fm_block() {
-  # prints the frontmatter block (without the fences) of FILE.
-  awk 'NR==1 && $0=="---"{f=1;next} f && $0=="---"{exit} f{print}' "$1" 2>/dev/null
+  # prints the frontmatter block (without the fences or CR) of FILE.
+  LC_ALL=C awk "$FM_AWK"'
+    NR==1 { if (!fence($0)) exit; next }
+    fence($0) { printf "%s", block; exit }
+    { sub(/\r$/,""); block=block $0 "\n" }
+  ' "$1" 2>/dev/null
 }
 
 fm_field() {
@@ -288,8 +323,23 @@ entry_id_of() {
 }
 
 body_of() {
-  # prints the body (everything after the closing frontmatter fence).
-  awk 'NR==1 && $0=="---"{f=1;next} f && $0=="---"{f=0;b=1;next} b{print}' "$1" 2>/dev/null
+  # prints the body: all lines after the frontmatter, or all lines without one.
+  LC_ALL=C awk "$FM_AWK"'
+    NR==1 && fence($0) { f=1; next }
+    f { if (fence($0)) f=0; next }
+    { print }
+  ' "$1" 2>/dev/null
+}
+
+keeps_body() {
+  # keeps_body NEW OLD TMP -> rc 0 if NEW's body starts with all of OLD's body
+  # (secrets masked). TMP is a scratch path.
+  local size
+  entry_readable "$1" && entry_readable "$2" || return 1
+  body_of "$2" | redact_write >"$3" || return 1
+  [ "$(body_of "$2" | wc -l)" -eq "$(wc -l <"$3")" ] || return 1
+  size=$(wc -c <"$3") || return 1
+  body_of "$1" | head -c "$((size))" | cmp -s - "$3"
 }
 
 # --------------------------------------------------------------------------
@@ -456,7 +506,7 @@ body_guard_ok() {
   # body_guard_ok NEW_BODY_FILE ORIG_FILE -> rc 0 if NEW is an acceptable
   # replacement for ORIG's body.
   local nf="$1" of="$2" stripped ns os
-  [ -f "$nf" ] || return 1
+  [ -f "$nf" ] && entry_readable "$of" || return 1
   stripped=$(tr -d '[:space:]' <"$nf" 2>/dev/null)
   [ -n "$stripped" ] || return 1          # empty / whitespace-only
   [ "$stripped" = "null" ] && return 1    # literal null leaked from JSON
@@ -472,7 +522,9 @@ body_guard_ok() {
 # commit_file: the only function that changes a memory entry, MEMORY.md or
 # AGENTS.md. Whatever the caller checked earlier, it checks again right before
 # the change: the lock is still ours, and the destination is still the version
-# the new content was made from. BACKUP_DIR and LOCKDIR are set by the worker.
+# the new content was made from. LOCKDIR is set by the worker.
+# A change is one rename of a complete, compared temp file, so a failure leaves
+# the old file in place. No copy of the old content is kept: it could be read later.
 # --------------------------------------------------------------------------
 
 lock_owned() {
@@ -494,14 +546,6 @@ resolve_inside() {
   case "$real/" in "$root"/*) printf '%s/%s' "$real" "${p##*/}" ;; *) return 1 ;; esac
 }
 
-backup_once() {
-  # Snapshot pre-run content once per file, so several ops keep the true original.
-  local f="$1" b
-  [ -n "${BACKUP_DIR:-}" ] && [ -f "$f" ] || return 0
-  b="${BACKUP_DIR}/$(printf '%s' "$f" | sed 's#/#_#g').bak"
-  [ -e "$b" ] || cp "$f" "$b" 2>/dev/null || true
-}
-
 COMMIT_TMP=""
 commit_file() {
   # commit_file DEST EXPECTED [SRC]
@@ -514,9 +558,8 @@ commit_file() {
     COMMIT_TMP=$(mktemp "${dest%/*}/.dwtmp.XXXXXX" 2>/dev/null) || return 1
     # Keep the mode of an existing file.
     [ ! -f "$dest" ] || cp -p "$dest" "$COMMIT_TMP" 2>/dev/null
-    cat "$src" >"$COMMIT_TMP" 2>/dev/null || { commit_discard; return 1; }
+    cat "$src" >"$COMMIT_TMP" 2>/dev/null && cmp -s "$src" "$COMMIT_TMP" || { commit_discard; return 1; }
   fi
-  backup_once "$dest"
   if [ "$(version_of "$dest")" != "$expected" ]; then
     log "commit: $dest is not the version this change was made from -> refused"
   elif ! lock_owned; then

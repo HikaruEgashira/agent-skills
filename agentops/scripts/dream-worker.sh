@@ -9,7 +9,7 @@
 # 3 phases:
 #   1. build working set (FOCUS=delta + 1-hop neighbors + dup candidates + index)
 #   2. one least-privilege `claude -p` call -> JSON ops
-#   3. validate + threshold-gate + apply (per-run backups, atomic, slug-safe)
+#   3. validate + threshold-gate + apply (atomic, slug-safe)
 #      then advance the fingerprint, rebuild the MEMORY.md index and mirror
 #      durable entries to AGENTS.md.
 #
@@ -43,10 +43,8 @@ INDEX_END="<!-- agentops:dreaming:index:end -->"
 MIRROR_START="<!-- agentops:dreaming:start -->"
 MIRROR_END="<!-- agentops:dreaming:end -->"
 
-# --- workspace + backups (per-run) ----------------------------------------
+# --- workspace (per-run) ----------------------------------------
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/agentops-dream.XXXXXX" 2>/dev/null) || exit 0
-BACKUP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agentops-dream-bak.XXXXXX" 2>/dev/null) || BACKUP_DIR=""
-export BACKUP_DIR
 
 # in-memory id->file index file (id<TAB>path), kept authoritative across ops.
 INDEX_F="${WORK}/index.tsv"
@@ -124,12 +122,14 @@ done
 file_for_id() { map_get "$INDEX_F" "$1"; }  # authoritative; kept in sync on mutation
 
 # TOCTOU: re-validate delta against current disk under the lock. Drop ids that
-# no longer exist.
+# no longer exist, and leave entries that cannot be read reliably for a later run.
 : >"$FOCUS_F"
 if [ -n "$DELTA_FILE" ] && [ -s "$DELTA_FILE" ]; then
   while IFS= read -r did; do
     [ -n "$did" ] || continue
-    [ -n "$(file_for_id "$did")" ] && printf '%s\n' "$did" >>"$FOCUS_F"
+    df=$(file_for_id "$did"); [ -n "$df" ] || continue
+    entry_readable "$df" || { log "entry $did has unreadable frontmatter or bytes -> left as is"; continue; }
+    printf '%s\n' "$did" >>"$FOCUS_F"
   done <"$DELTA_FILE"
 fi
 sort -u -o "$FOCUS_F" "$FOCUS_F" 2>/dev/null || true
@@ -206,7 +206,7 @@ emit_entry() {
   # Read the file once: the text sent and the version recorded are the same bytes.
   local id="$1" f focus name desc typ flagged
   f="$WORK/read/$id.md"
-  cat "$(file_for_id "$id")" >"$f" 2>/dev/null || return 1
+  cat "$(file_for_id "$id")" >"$f" 2>/dev/null && entry_readable "$f" || return 1
   if id_is_focus "$id"; then focus="true"; else focus="false"; fi
   name=$(entry_name_of "$f")
   desc=$(fm_field "$f" description)
@@ -404,13 +404,14 @@ store() {
   map_set "$INDEX_F" "$id" "$f"
 }
 
-# write_entry NAME DESC TYPE FLAGGED SLUG <stdin=body>
+# write_entry NAME DESC TYPE FLAGGED SLUG [KEEP] <stdin=body>
 # Builds a safe entry. NAME/DESC are sanitized (no newline, no leading ---),
 # emitted as quoted YAML scalars; body is redacted with the conservative
 # masker. An existing SLUG is replaced only if it is still the version the model
-# received or this run wrote; any other SLUG must be unused.
+# received or this run wrote; any other SLUG must be unused. With KEEP, the
+# entry is refused unless it still contains the whole body of that file.
 write_entry() {
-  local name="$1" desc="$2" typ="$3" flagged="$4" slug="$5"
+  local name="$1" desc="$2" typ="$3" flagged="$4" slug="$5" keep="${6:-}"
   local bf known
 
   is_safe_id "$slug" || { log "write_entry: unsafe slug rejected: $slug"; return 1; }
@@ -453,9 +454,14 @@ write_entry() {
     printf -- '---\n'
     redact_write <"$bf"
   } >"$bf.entry"
+  if [ -n "$keep" ] && ! keeps_body "$bf.entry" "$keep" "$bf.keep"; then
+    log "write_entry: $slug would lose text of the original body -> refused"
+    rm -f "$bf" "$bf.entry" "$bf.keep" 2>/dev/null
+    return 1
+  fi
   store "$slug" "${known:--}" "$bf.entry"
   local rc=$?
-  rm -f "$bf" "$bf.entry" 2>/dev/null
+  rm -f "$bf" "$bf.entry" "$bf.keep" 2>/dev/null
   return $rc
 }
 
@@ -471,6 +477,7 @@ replace_links() {
   while IFS= read -r f; do
     cat "$f" >"$WORK/link.old" 2>/dev/null || continue
     grep -qF "$needle" "$WORK/link.old" || continue
+    [ "$f" = "$MEMDIR/MEMORY.md" ] || entry_readable "$WORK/link.old" || continue
     id=$(entry_id_of "$f")
     repl=""
     if [ -n "$new" ] && [ "$id" != "$new" ]; then repl="[[${new}]]"; fi
@@ -500,7 +507,7 @@ set_flag_on() {
   name=$(entry_name_of "$f"); desc=$(fm_field "$f" description); typ=$(fm_type "$f")
   bf=$(mktemp "${WORK}/fb.XXXXXX") || return 0
   { body_of "$f"; printf '\n> [agentops:dreaming flag] %s\n' "$reason"; } >"$bf"
-  write_entry "$name" "$desc" "$typ" "true" "$slug" <"$bf"
+  write_entry "$name" "$desc" "$typ" "true" "$slug" "$f" <"$bf"
   rm -f "$bf" 2>/dev/null
 }
 
@@ -579,7 +586,7 @@ while [ "$i" -lt "$OPCOUNT" ]; do
       done <<EOF
 $links
 EOF
-      write_entry "$name" "$desc" "$typ" "$fl" "$t" <"$bf" && log "op[$((i-1))] relink $t ($cc)"
+      write_entry "$name" "$desc" "$typ" "$fl" "$t" "$f" <"$bf" && log "op[$((i-1))] relink $t ($cc)"
       rm -f "$bf" 2>/dev/null
       ;;
 
@@ -635,7 +642,8 @@ EOF
         continue
       fi
 
-      # body source.
+      # body source. Without a new body the old one must survive in full.
+      keep=""
       bf=$(mktemp "${WORK}/ub.XXXXXX") || continue
       if [ "$nb" = "true" ]; then
         printf '%s' "$OP" | jq -r '.new_body' >"$bf"
@@ -647,12 +655,13 @@ EOF
         fi
       else
         body_of "$f" >"$bf"
+        keep="$f"
       fi
 
       if [ "$new_slug" = "$t" ]; then
         # pure in-place rewrite.
         if [ "$cc" -lt "$WORDING_BAR" ]; then rm -f "$bf"; log "op[$((i-1))] update conf<$WORDING_BAR -> skip"; continue; fi
-        write_entry "$name" "$desc" "$typ" "$fl" "$t" <"$bf" && log "op[$((i-1))] update(rewrite) $t ($cc)"
+        write_entry "$name" "$desc" "$typ" "$fl" "$t" "$keep" <"$bf" && log "op[$((i-1))] update(rewrite) $t ($cc)"
         rm -f "$bf" 2>/dev/null
       elif [ "$del_src" = "true" ]; then
         # RENAME: delete source -> DELETE bar; downgrade-to-flag below it.
@@ -669,7 +678,7 @@ EOF
         if [ "$(version_of "${MEMDIR}/${new_slug}.md")" != "-" ]; then
           rm -f "$bf"; log "op[$((i-1))] update(rename) target slug exists -> flag"; set_flag_on "$t" "dreaming: rename collides with $new_slug"; continue
         fi
-        if write_entry "$name" "$desc" "$typ" "$fl" "$new_slug" <"$bf"; then
+        if write_entry "$name" "$desc" "$typ" "$fl" "$new_slug" "$keep" <"$bf"; then
           if store "$t" "$(map_get "$VERS_F" "$t")"; then
             replace_links "$t" "$new_slug"
             DESTRUCTIVE_COUNT=$((DESTRUCTIVE_COUNT + 1))
@@ -686,7 +695,7 @@ EOF
         if [ "$(version_of "${MEMDIR}/${new_slug}.md")" != "-" ]; then
           rm -f "$bf"; log "op[$((i-1))] update(split) slug exists -> skip"; continue
         fi
-        write_entry "$name" "$desc" "$typ" "$fl" "$new_slug" <"$bf" && log "op[$((i-1))] update(split) $t -> +$new_slug ($cc)"
+        write_entry "$name" "$desc" "$typ" "$fl" "$new_slug" "$keep" <"$bf" && log "op[$((i-1))] update(split) $t -> +$new_slug ($cc)"
         rm -f "$bf" 2>/dev/null
       fi
       ;;
@@ -836,11 +845,11 @@ mirror_agents() {
     cwd_root="$RT_CWD"
   else
     case "$MEMDIR" in
-      "${HOME}/.claude/projects/"*) : ;;
+      "$(projects_dir)/"*) : ;;
       *) log "mirror: non-default memdir, skip AGENTS.md"; return 0 ;;
     esac
     # best-effort reconstruction (lossy): -Users-x-p back into /Users/x/p
-    cwd_root=$(printf '%s' "$MEMDIR" | sed -E "s#^${HOME}/.claude/projects/##; s#/memory\$##")
+    cwd_root=${MEMDIR#"$(projects_dir)/"}; cwd_root=${cwd_root%/memory}
     cwd_root="/$(printf '%s' "$cwd_root" | sed -E 's#^-+##; s#-#/#g')"
   fi
   [ -d "$cwd_root" ] || { log "mirror: cwd root absent ($cwd_root) -> skip"; return 0; }
@@ -872,5 +881,5 @@ mirror_agents() {
 mirror_agents || { log "mirror sync failed"; exit 0; }
 
 save_state listed <"$WORK/listed" && rm -f "$STATE_DIR/unlisted"
-log "done: applied=$DESTRUCTIVE_COUNT destructive (of $OPCOUNT ops), backups=$BACKUP_DIR"
+log "done: applied=$DESTRUCTIVE_COUNT destructive (of $OPCOUNT ops)"
 exit 0

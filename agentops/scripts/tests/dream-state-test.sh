@@ -4,7 +4,7 @@ set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 box=$(mktemp -d "${TMPDIR:-/tmp}/dream-state-test.XXXXXX")
 trap 'rm -rf "$box"' EXIT
-export HOME="$box" TMPDIR="$box" CLAUDE_PLUGIN_ROOT="$root" BACKUP_DIR=""
+export HOME="$box" TMPDIR="$box" CLAUDE_PLUGIN_ROOT="$root"
 . "$root/scripts/dream-lib.sh"
 mem="$box/memory"
 state=$(state_dir_for "$mem")
