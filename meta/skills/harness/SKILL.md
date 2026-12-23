@@ -73,7 +73,7 @@ When the harness skill triggers, first establish what already exists.
 
 #### 2-3. Agent separation criteria
 
-Judge on four axes: expertise, parallelism, context, reusability. See "Agent separation criteria" in `references/agent-design-patterns.md`.
+Judge on four axes: expertise, parallelism, context, reusability. See "Splitting vs Merging Agents" in `references/agent-design-patterns.md`.
 
 ### Phase 3: Generate Agent Definitions
 
