@@ -74,7 +74,7 @@ pass() { echo "PASS: $step"; }
 
 start 'commit_file refuses a changed, foreign or unowned destination'
 echo new >"$HOME/new"; echo text >"$mem/x.md"; mkdir "$mem/dir.md"
-LOCKDIR=$(lock_acquire "$mem")
+LOCKDIR=$(lock_acquire "$mem"); workspace_open "$LOCKDIR"
 v=$(version_of "$mem/x.md")
 ! commit_file "$mem/x.md" - "$HOME/new" || exit 1
 ! commit_file "$mem/x.md" stale "$HOME/new" || exit 1
@@ -93,7 +93,7 @@ lock_release "$LOCKDIR"
 ! commit_file "$mem/z.md" - "$HOME/new" || exit 1
 has x new; [ ! -e "$mem/z.md" ]
 [ -z "$(find "$mem" -name '.dwtmp*')" ]
-unset LOCKDIR
+workspace_remove "$WORK"; unset LOCKDIR; WORK=""
 pass
 
 start 'a new name never replaces the index or an entry the model did not see'
@@ -150,7 +150,7 @@ pass
 
 start 'a worker whose lock was reclaimed changes nothing more'
 entry a; entry b
-echo earlier >"$state/fingerprint"
+printf 'a\tearlier\n' >"$state/fingerprint"
 before_mv_to "$mem/a.md" <<'HOOK'
 . "$CLAUDE_PLUGIN_ROOT/scripts/dream-lib.sh"
 state=$(state_dir_for "$HOME/memory")
@@ -160,7 +160,7 @@ HOOK
 run "$(ops_write a),$(ops_write b),$(ops_delete b)" a b
 [ -d "$(cat "$HOME/new-owner")" ]
 has b 'fixture b'; [ ! -e "$mem/MEMORY.md" ]; [ ! -e "$HOME/project/AGENTS.md" ]
-[ "$(cat "$state/fingerprint")" = earlier ]
+[ "$(cut -f2 "$state/fingerprint")" = earlier ]
 pass
 
 start 'a working lock is not stale'

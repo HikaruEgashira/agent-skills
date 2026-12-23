@@ -44,7 +44,16 @@ MIRROR_START="<!-- agentops:dreaming:start -->"
 MIRROR_END="<!-- agentops:dreaming:end -->"
 
 # --- workspace (per-run) ----------------------------------------
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/agentops-dream.XXXXXX" 2>/dev/null) || exit 0
+cleanup() {
+  commit_discard
+  [ -z "$WORK" ] || workspace_remove "$WORK"
+  [ -n "$DELTA_FILE" ] && rm -f "$DELTA_FILE" 2>/dev/null || true
+  lock_release "$LOCKDIR"
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+workspace_reclaim
+workspace_open "$LOCKDIR" || { log "worker: no workspace"; exit 0; }
 
 # in-memory id->file index file (id<TAB>path), kept authoritative across ops.
 INDEX_F="${WORK}/index.tsv"
@@ -82,13 +91,6 @@ save_fingerprint() {
   awk -F'\t' 'FILENAME==ARGV[1] { on[$1]=1; next } $1 in on' "$WORK/ids" "$DONE_F" | sort | save_state fingerprint
 }
 
-cleanup() {
-  commit_discard
-  rm -rf "${WORK:?}" 2>/dev/null || true
-  [ -n "$DELTA_FILE" ] && rm -f "$DELTA_FILE" 2>/dev/null || true
-  lock_release "$LOCKDIR"
-}
-
 bail() {
   # bail MESSAGE -- log, advance rate (so a failing model call still rate-limits),
   # release, exit 0. Does NOT advance fingerprint (so the same delta retries).
@@ -99,15 +101,97 @@ bail() {
 
 need_lock() { lock_owned || { log "worker: lock lost -> stop"; exit 0; }; }
 
-trap cleanup EXIT
-trap 'exit 0' INT TERM
-
 # --- sanity ----------------------------------------------------------------
 [ -n "$MEMDIR" ] && [ -d "$MEMDIR" ] || { log "worker: no memdir"; exit 0; }
 need_lock
-# Left by a run that was killed between its temp file and the rename.
+# Left by a killed run of an earlier version, which did not record its temp files.
 rm -f "$MEMDIR"/.dwtmp.??????
 [ ! -f "$STATE_DIR/fingerprint" ] || cat "$STATE_DIR/fingerprint" >"$DONE_F"
+
+# ==========================================================================
+# The index and the mirror
+# ==========================================================================
+
+# rebuild MEMORY.md managed index block (desc redacted; slug-safe tokens).
+memory_index_sync() {
+  local body f id name desc typ
+  body=$(mktemp "${WORK}/midx.XXXXXX") || return 1
+  {
+    printf '# Memory Index\n\n'
+    while IFS= read -r f; do
+      id=$(entry_id_of "$f")
+      name=$(entry_name_of "$f" | redact_write)
+      desc=$(fm_field "$f" description | redact_write | tr '\r\n' '  ')
+      typ=$(fm_type "$f")
+      printf -- '- [[%s]] (%s) — %s\n' "$id" "$typ" "$desc"
+    done < <(entry_files "$MEMDIR")
+  } >"$body"
+  managed_block_upsert "${MEMDIR}/MEMORY.md" "$INDEX_START" "$INDEX_END" <"$body" || return 1
+  rm -f "$body" 2>/dev/null
+}
+
+# mirror durable, unflagged project|reference entries to AGENTS.md.
+# Fail-closed: skip any entry whose mirrored content trips secret_present.
+mirror_agents() {
+  [ "$MIRROR" = "1" ] || return 0
+  local cwd_root agents body f id name desc typ flagged blob
+  # AGENTS.md lives at the project root. Prefer the real cwd passed by the
+  # caller (AGENTOPS_RT_CWD): the slug encoding '/'+'.'->'-' is lossy, so
+  # reconstructing from MEMDIR cannot distinguish github.com from github/com.
+  if [ -n "$RT_CWD" ] && [ -d "$RT_CWD" ]; then
+    cwd_root="$RT_CWD"
+  else
+    case "$MEMDIR" in
+      "$(projects_dir)/"*) : ;;
+      *) log "mirror: non-default memdir, skip AGENTS.md"; return 0 ;;
+    esac
+    # best-effort reconstruction (lossy): -Users-x-p back into /Users/x/p
+    cwd_root=${MEMDIR#"$(projects_dir)/"}; cwd_root=${cwd_root%/memory}
+    cwd_root="/$(printf '%s' "$cwd_root" | sed -E 's#^-+##; s#-#/#g')"
+  fi
+  [ -d "$cwd_root" ] || { log "mirror: cwd root absent ($cwd_root) -> skip"; return 0; }
+  agents="${cwd_root}/AGENTS.md"
+
+  body=$(mktemp "${WORK}/mir.XXXXXX") || return 1
+  {
+    printf '# Project memory (managed by agentops dreaming — do not edit between markers)\n\n'
+    while IFS= read -r f; do
+      typ=$(fm_type "$f")
+      case "$typ" in project|reference) : ;; *) continue ;; esac
+      flagged=$(fm_flagged "$f"); [ "$flagged" = "1" ] && continue
+      id=$(entry_id_of "$f")
+      name=$(entry_name_of "$f")
+      desc=$(fm_field "$f" description)
+      blob=$(printf '%s\n%s\n' "$name" "$desc"; body_of "$f")
+      # fail-closed secret check on the (already redacted) blob.
+      if printf '%s' "$blob" | redact | secret_present; then
+        log "mirror: entry $id trips secret check -> skip"
+        continue
+      fi
+      printf -- '## %s ([[%s]])\n%s\n\n' "$(printf '%s' "$name" | redact)" "$id" "$(printf '%s' "$desc" | redact)"
+    done < <(entry_files "$MEMDIR")
+  } >"$body"
+  managed_block_upsert "$agents" "$MIRROR_START" "$MIRROR_END" <"$body" || return 1
+  rm -f "$body" 2>/dev/null
+  log "mirror: updated $agents"
+}
+
+refresh_lists() {
+  : >"$STATE_DIR/unlisted"
+  entry_ids "$MEMDIR" >"$WORK/listed"
+  memory_index_sync || { log "index sync failed"; return 1; }
+  mirror_agents || { log "mirror sync failed"; return 1; }
+  save_state listed <"$WORK/listed" && rm -f "$STATE_DIR/unlisted"
+}
+
+# A deleted entry leaves the index and mirror now: the model call below can fail
+# or have nothing to send. Entries that still wait for the model stay pending,
+# because only save_fingerprint records them as processed.
+REFRESHED=0
+if [ "$PROMOTE" != "audit" ] && lists_stale "$STATE_DIR" "$MEMDIR"; then
+  refresh_lists && REFRESHED=1
+  need_lock
+fi
 
 # ==========================================================================
 # Phase 1: build working set
@@ -198,15 +282,16 @@ id_is_focus()      { grep -qxF -- "$1" "$FOCUS_F"; }
 # ==========================================================================
 
 DATA_F="${WORK}/data.txt"
-mkdir "$WORK/read" || exit 0
 : >"$DATA_F"
 
 emit_entry() {
   # emit one fenced DATA entry (redacted) into DATA_F.
-  # Read the file once: the text sent and the version recorded are the same bytes.
+  # The unmasked text is not copied to disk. The same version before and after
+  # reading means that the text sent is the version recorded.
   local id="$1" f focus name desc typ flagged
-  f="$WORK/read/$id.md"
-  cat "$(file_for_id "$id")" >"$f" 2>/dev/null && entry_readable "$f" || return 1
+  f=$(file_for_id "$id")
+  ENTRY_VERSION=$(version_of "$f")
+  entry_readable "$f" || return 1
   if id_is_focus "$id"; then focus="true"; else focus="false"; fi
   name=$(entry_name_of "$f")
   desc=$(fm_field "$f" description)
@@ -220,6 +305,8 @@ emit_entry() {
     body_of "$f"
     printf '\n<<<END id=%s>>>\n\n' "$id"
   } | redact >"$WORK/entry"
+  ENTRY_DIGEST=$(digest_of "$f")
+  [ "$(version_of "$f")" = "$ENTRY_VERSION" ]
 }
 
 # emit selected entries until MAX_BYTES, focus first.
@@ -228,13 +315,13 @@ emit_capped() {
   local id sz
   while IFS= read -r id; do
     [ -n "$(file_for_id "$id")" ] || continue
-    emit_entry "$id" || { log "entry $id is unreadable -> not sent"; continue; }
+    emit_entry "$id" || { log "entry $id is unreadable or being edited -> not sent"; continue; }
     sz=$(wc -c <"$WORK/entry")
     if [ "$((USED + sz))" -gt "$MAX_BYTES" ]; then TRUNCATED=1; continue; fi
     cat "$WORK/entry" >>"$DATA_F" || bail "payload write failed"
     printf '%s\n' "$id" >>"$SENT_F"
-    map_set "$VERS_F" "$id" "$(version_of "$WORK/read/$id.md")"
-    map_set "$DONE_F" "$id" "$(digest_of "$WORK/read/$id.md")"
+    map_set "$VERS_F" "$id" "$ENTRY_VERSION"
+    map_set "$DONE_F" "$id" "$ENTRY_DIGEST"
     USED=$((USED + sz))
   done
 }
@@ -470,14 +557,15 @@ write_entry() {
 # Uses awk index()/substr -- NO sed, NO regex/replacement metacharacter exposure.
 # (Findings: sed-injection / metachar corruption.)
 replace_links() {
-  local old="$1" new="${2:-}" needle repl f id
+  local old="$1" new="${2:-}" needle repl f id expected
   is_safe_id "$old" || return 0
   [ -z "$new" ] || is_safe_id "$new" || return 0
   needle="[[${old}]]"
   while IFS= read -r f; do
-    cat "$f" >"$WORK/link.old" 2>/dev/null || continue
-    grep -qF "$needle" "$WORK/link.old" || continue
-    [ "$f" = "$MEMDIR/MEMORY.md" ] || entry_readable "$WORK/link.old" || continue
+    # Taken before the text is read: the commit is refused if the file changed since.
+    expected=$(version_of "$f")
+    grep -qF "$needle" "$f" 2>/dev/null || continue
+    [ "$f" = "$MEMDIR/MEMORY.md" ] || entry_readable "$f" || continue
     id=$(entry_id_of "$f")
     repl=""
     if [ -n "$new" ] && [ "$id" != "$new" ]; then repl="[[${new}]]"; fi
@@ -491,11 +579,11 @@ replace_links() {
         }
         print out line
       }
-    ' "$WORK/link.old" >"$WORK/link.new" || continue
+    ' "$f" >"$WORK/link.new" || continue
     if [ "$f" = "$MEMDIR/MEMORY.md" ]; then
-      commit_file "$f" "$(version_of "$WORK/link.old")" "$WORK/link.new"
+      commit_file "$f" "$expected" "$WORK/link.new"
     else
-      store "$id" "$(version_of "$WORK/link.old")" "$WORK/link.new"
+      store "$id" "$expected" "$WORK/link.new"
     fi
   done < <(entry_files "$MEMDIR"; [ -z "$new" ] || [ ! -f "$MEMDIR/MEMORY.md" ] || printf '%s\n' "$MEMDIR/MEMORY.md")
 }
@@ -811,75 +899,7 @@ save_fingerprint || { log "fingerprint not saved"; exit 0; }
 # ==========================================================================
 # Post-apply: rebuild MEMORY.md, mirror to AGENTS.md
 # ==========================================================================
-: >"$STATE_DIR/unlisted"
-entry_ids "$MEMDIR" >"$WORK/listed"
-
-# rebuild MEMORY.md managed index block (desc redacted; slug-safe tokens).
-memory_index_sync() {
-  local body f id name desc typ
-  body=$(mktemp "${WORK}/midx.XXXXXX") || return 1
-  {
-    printf '# Memory Index\n\n'
-    while IFS= read -r f; do
-      id=$(entry_id_of "$f")
-      name=$(entry_name_of "$f" | redact_write)
-      desc=$(fm_field "$f" description | redact_write | tr '\r\n' '  ')
-      typ=$(fm_type "$f")
-      printf -- '- [[%s]] (%s) — %s\n' "$id" "$typ" "$desc"
-    done < <(entry_files "$MEMDIR")
-  } >"$body"
-  managed_block_upsert "${MEMDIR}/MEMORY.md" "$INDEX_START" "$INDEX_END" <"$body" || return 1
-  rm -f "$body" 2>/dev/null
-}
-memory_index_sync || { log "index sync failed"; exit 0; }
-
-# mirror durable, unflagged project|reference entries to AGENTS.md.
-# Fail-closed: skip any entry whose mirrored content trips secret_present.
-mirror_agents() {
-  [ "$MIRROR" = "1" ] || return 0
-  local cwd_root agents body f id name desc typ flagged blob
-  # AGENTS.md lives at the project root. Prefer the real cwd passed by the
-  # caller (AGENTOPS_RT_CWD): the slug encoding '/'+'.'->'-' is lossy, so
-  # reconstructing from MEMDIR cannot distinguish github.com from github/com.
-  if [ -n "$RT_CWD" ] && [ -d "$RT_CWD" ]; then
-    cwd_root="$RT_CWD"
-  else
-    case "$MEMDIR" in
-      "$(projects_dir)/"*) : ;;
-      *) log "mirror: non-default memdir, skip AGENTS.md"; return 0 ;;
-    esac
-    # best-effort reconstruction (lossy): -Users-x-p back into /Users/x/p
-    cwd_root=${MEMDIR#"$(projects_dir)/"}; cwd_root=${cwd_root%/memory}
-    cwd_root="/$(printf '%s' "$cwd_root" | sed -E 's#^-+##; s#-#/#g')"
-  fi
-  [ -d "$cwd_root" ] || { log "mirror: cwd root absent ($cwd_root) -> skip"; return 0; }
-  agents="${cwd_root}/AGENTS.md"
-
-  body=$(mktemp "${WORK}/mir.XXXXXX") || return 1
-  {
-    printf '# Project memory (managed by agentops dreaming — do not edit between markers)\n\n'
-    while IFS= read -r f; do
-      typ=$(fm_type "$f")
-      case "$typ" in project|reference) : ;; *) continue ;; esac
-      flagged=$(fm_flagged "$f"); [ "$flagged" = "1" ] && continue
-      id=$(entry_id_of "$f")
-      name=$(entry_name_of "$f")
-      desc=$(fm_field "$f" description)
-      blob=$(printf '%s\n%s\n' "$name" "$desc"; body_of "$f")
-      # fail-closed secret check on the (already redacted) blob.
-      if printf '%s' "$blob" | redact | secret_present; then
-        log "mirror: entry $id trips secret check -> skip"
-        continue
-      fi
-      printf -- '## %s ([[%s]])\n%s\n\n' "$(printf '%s' "$name" | redact)" "$id" "$(printf '%s' "$desc" | redact)"
-    done < <(entry_files "$MEMDIR")
-  } >"$body"
-  managed_block_upsert "$agents" "$MIRROR_START" "$MIRROR_END" <"$body" || return 1
-  rm -f "$body" 2>/dev/null
-  log "mirror: updated $agents"
-}
-mirror_agents || { log "mirror sync failed"; exit 0; }
-
-save_state listed <"$WORK/listed" && rm -f "$STATE_DIR/unlisted"
+# Without a model pass, the refresh above already did this.
+[ ! -s "$FOCUS_F" ] && [ "$REFRESHED" = 1 ] || refresh_lists || exit 0
 log "done: applied=$DESTRUCTIVE_COUNT destructive (of $OPCOUNT ops)"
 exit 0

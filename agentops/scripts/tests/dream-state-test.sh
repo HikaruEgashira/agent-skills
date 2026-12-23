@@ -85,7 +85,7 @@ for f in "$mem/MEMORY.md" "$box/AGENTS.md"; do
 done
 echo 'PASS: deletion through the last entry refreshes both blocks without the model'
 
-LOCKDIR=$(lock_acquire "$mem")
+LOCKDIR=$(lock_acquire "$mem"); workspace_open "$LOCKDIR"
 for markers in 'end start' 'start start end' 'start' 'end' 'start end end'; do
   printf '%s\n' outside $markers footer >"$box/markers"
   cp "$box/markers" "$box/markers.before"

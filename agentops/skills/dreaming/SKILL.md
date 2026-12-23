@@ -138,7 +138,8 @@ bash agentops/scripts/tests/dream-body-test.sh
 fake claude バイナリで worker を直接駆動し、「モデル出力が null / 空 / 空白 / 非JSON /
 大幅短縮のとき対象 entry が byte 単位で不変」という回帰を固定します (jq + coreutils のみ、
 ネットワーク・実モデル不要)。`dream-commit-test.sh` は、実行中の編集・ロックの回収・強制終了・
-大文字小文字だけが違う名前を一時ディレクトリで再現します。
+大文字小文字だけが違う名前を一時ディレクトリで再現します。`dream-body-test.sh` は、強制終了の後に本文が
+残っていないことを、ファイル名でなく本文の検索で確かめます。
 
 ## 脅威モデル要約
 
