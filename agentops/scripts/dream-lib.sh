@@ -773,7 +773,7 @@ managed_block_upsert() {
   # managed_block_upsert FILE START END <stdin=block-content>
   # If file lacks the markers, append a fresh block. An edit made meanwhile is
   # kept: the block is rebuilt on top of it.
-  local file="$1" start="$2" end="$3" content expected old try rc=1
+  local file="$1" start="$2" end="$3" content expected old rc=1
   # Never replace a link that leads elsewhere, for example into a dotfiles store.
   if [ -L "$file" ] && ! resolve_inside "$file" >/dev/null; then log "block: $file links outside its directory -> skip"; return 0; fi
   content=$(cat) || return 1
