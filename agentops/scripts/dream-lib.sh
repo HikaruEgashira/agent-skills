@@ -779,7 +779,7 @@ managed_block_upsert() {
   content=$(cat) || return 1
   case "$content" in *"$start"*|*"$end"*) return 1 ;; esac
   [ -n "$WORK" ] && printf '%s\n' "$content" >"$WORK/block" || return 1
-  for try in 1 2 3; do
+  for _ in 1 2 3; do
     # The version is taken before the text is read: commit_file then refuses the
     # result if the file changed in between.
     old=/dev/null

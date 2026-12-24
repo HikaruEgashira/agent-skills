@@ -7,7 +7,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 # Name the template: without one, macOS mktemp ignores TMPDIR.
 top=$(mktemp -d "${TMPDIR:-/tmp}/dream-commit-test.XXXXXX")
 top=$(cd "$top" && pwd -P)
-step=setup
+step=setup status=0
 trap 'status=$?; [ "$status" = 0 ] || { echo "FAIL: $step" >&2; cat "$HOME/.claude/agentops/dream.log" >&2 2>/dev/null; }; rm -rf "${top:?}"' EXIT
 export CLAUDE_PLUGIN_ROOT="$root" AGENTOPS_DREAM_PROMOTE=apply AGENTOPS_DREAM_MIN_INTERVAL=0 AGENTOPS_DREAM_MAX_PER_DAY=99
 unset AGENTOPS_DREAM_MAX_BYTES AGENTOPS_DREAM_DISABLE
