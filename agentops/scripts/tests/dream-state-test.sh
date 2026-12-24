@@ -77,7 +77,7 @@ chmod +x "$box/bin/nohup"
 exec 3<>"$box/done"
 printf '{"cwd":"%s"}' "$box" | bash "$root/scripts/dream.sh"
 read -r -t 10 result <&3
-test "$result" = done
+test "$result" = "done"
 test ! -s "$state/fingerprint"
 test ! -f "$box/sent"
 for f in "$mem/MEMORY.md" "$box/AGENTS.md"; do
