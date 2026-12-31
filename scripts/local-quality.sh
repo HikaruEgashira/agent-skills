@@ -5,7 +5,9 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 mapfile -t scripts < <(git ls-files '*.sh')
-bash -n "${scripts[@]}"
+for script in "${scripts[@]}"; do
+  bash -n "$script"
+done
 shellcheck --severity=warning "${scripts[@]}"
 
 mapfile -t manifests < <(git ls-files '*.json')
