@@ -109,10 +109,10 @@ start 'the hook leaves an unreadable entry alone until it is repaired'
 printf -- '---\nname: open\nfact\n' >"$mem/open.md"
 export AGENTOPS_DREAM_MEMORY_DIR="$mem" AGENTOPS_DREAM_CLAUDE_BIN="$HOME/model"
 printf '%s\n' '#!/bin/sh' 'echo started >"$HOME/started"' >"$HOME/bin/nohup"; chmod +x "$HOME/bin/nohup"
-printf '{"cwd":"%s"}' "$HOME" | PATH="$HOME/bin:$PATH" bash "$root/scripts/dream.sh"
+printf '{"cwd":"%s"}' "$HOME" | env PATH="$HOME/bin:$PATH" bash "$root/scripts/dream.sh"
 [ ! -e "$state/lock" ]
 printf -- '---\nname: open\n---\nfact\n' >"$mem/open.md"
-printf '{"cwd":"%s"}' "$HOME" | PATH="$HOME/bin:$PATH" bash "$root/scripts/dream.sh"
+printf '{"cwd":"%s"}' "$HOME" | env PATH="$HOME/bin:$PATH" bash "$root/scripts/dream.sh"
 [ -e "$state/lock" ]
 unset AGENTOPS_DREAM_MEMORY_DIR AGENTOPS_DREAM_CLAUDE_BIN
 pass
